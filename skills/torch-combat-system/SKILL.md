@@ -17,6 +17,7 @@ description: Project-specific rules for the Torch combat system demo built with 
 - Use Phaser for combat presentation, battle flow, animation, and canvas-driven interactions.
 - Use React with TypeScript and Vite for app structure, UI composition, and integration around the Phaser runtime.
 - Keep React UI concerns and Phaser gameplay concerns clearly separated.
+- Use `pnpm` for package installation, script execution, and dependency management in this project.
 
 ## Implementation Bias
 
