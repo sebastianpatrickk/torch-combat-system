@@ -280,6 +280,7 @@ export const advanceBattleSession = (session: BattleSession, now: number, cardMa
 export const playBattleCards = (
     session: BattleSession,
     cardIds: string[],
+    targetLabel: string | null,
     now: number,
     cardMap: CardLookup
 ): BattleSession => {
@@ -310,7 +311,7 @@ export const playBattleCards = (
         energy: Math.max(0, advancedSession.energy - totalEnergyCost),
         lastUpdatedAt: now,
         battleLog: [
-            `Played ${orderedPlayableCardIds.length} card${orderedPlayableCardIds.length === 1 ? '' : 's'} for ${totalEnergyCost} energy.`,
+            `Played ${orderedPlayableCardIds.length} card${orderedPlayableCardIds.length === 1 ? '' : 's'} for ${totalEnergyCost} energy${targetLabel ? ` at ${targetLabel}` : ''}.`,
             ...advancedSession.battleLog
         ].slice(0, MAX_BATTLE_LOG_ITEMS)
     };
