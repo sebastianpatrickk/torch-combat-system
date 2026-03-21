@@ -125,15 +125,17 @@ type BattleHandCardProps = {
     card: CombatCard;
     isPlayable: boolean;
     isAssigned: boolean;
+    onClick: (cardId: string) => void;
     onDragStart: (event: DragEvent<HTMLButtonElement>, cardId: string) => void;
 };
 
-function BattleHandCard({ card, isPlayable, isAssigned, onDragStart }: BattleHandCardProps)
+function BattleHandCard({ card, isPlayable, isAssigned, onClick, onDragStart }: BattleHandCardProps)
 {
     return (
         <button
             type="button"
             draggable={isPlayable && !isAssigned}
+            onClick={() => onClick(card.id)}
             onDragStart={(event) => onDragStart(event, card.id)}
             disabled={!isPlayable}
             className={`flex h-full flex-col gap-3 border-[3px] border-black p-4 text-left ${
@@ -425,6 +427,7 @@ type BattleScreenProps = {
     battleSlots: BattleSlots;
     queuedEnergyCost: number;
     canExecuteAttack: boolean;
+    onHandCardClick: (cardId: string) => void;
     onHandCardDragStart: (event: DragEvent<HTMLButtonElement>, cardId: string) => void;
     onBattleSlotDragOver: (event: DragEvent<HTMLElement>) => void;
     onBattleSlotDrop: (event: DragEvent<HTMLElement>, slotId: BattleSlotId) => void;
@@ -443,6 +446,7 @@ function BattleScreen({
     battleSlots,
     queuedEnergyCost,
     canExecuteAttack,
+    onHandCardClick,
     onHandCardDragStart,
     onBattleSlotDragOver,
     onBattleSlotDrop,
@@ -512,6 +516,7 @@ function BattleScreen({
                                     card={payloadHandCard}
                                     isPlayable={battleSession.energy >= payloadHandCard.energy}
                                     isAssigned={assignedCardIds.includes(payloadHandCard.id)}
+                                    onClick={onHandCardClick}
                                     onDragStart={onHandCardDragStart}
                                 />
                             )}
@@ -539,6 +544,7 @@ function BattleScreen({
                                         card={card}
                                         isPlayable={battleSession.energy >= card.energy}
                                         isAssigned={assignedCardIds.includes(card.id)}
+                                        onClick={onHandCardClick}
                                         onDragStart={onHandCardDragStart}
                                     />
                                 </div>
@@ -782,14 +788,11 @@ function App()
         event.dataTransfer.dropEffect = 'move';
     };
 
-    const handleBattleSlotDrop = (event: DragEvent<HTMLElement>, slotId: BattleSlotId) => {
-        event.preventDefault();
-
+    const assignCardToBattleSlot = (cardId: string, slotId: BattleSlotId) => {
         if (battleSession === null) {
             return;
         }
 
-        const cardId = event.dataTransfer.getData('text/plain');
         const card = combatCardMap.get(cardId);
 
         if (!card || !getVisibleHandCardIds(battleSession).includes(cardId)) {
@@ -817,11 +820,43 @@ function App()
         });
     };
 
+    const handleBattleSlotDrop = (event: DragEvent<HTMLElement>, slotId: BattleSlotId) => {
+        event.preventDefault();
+
+        assignCardToBattleSlot(event.dataTransfer.getData('text/plain'), slotId);
+    };
+
     const handleClearBattleSlot = (slotId: BattleSlotId) => {
         setBattleSlots((currentSlots) => ({
             ...currentSlots,
             [slotId]: null
         }));
+    };
+
+    const handleHandCardClick = (cardId: string) => {
+        const assignedSlotId = BATTLE_SLOT_IDS.find((slotId) => battleSlots[slotId] === cardId);
+
+        if (assignedSlotId) {
+            handleClearBattleSlot(assignedSlotId);
+            return;
+        }
+
+        const card = combatCardMap.get(cardId);
+
+        if (!card || battleSession === null || !getVisibleHandCardIds(battleSession).includes(cardId)) {
+            return;
+        }
+
+        if (card.type === 'payload') {
+            assignCardToBattleSlot(cardId, 'payload');
+            return;
+        }
+
+        const firstEmptyModifierSlot = (['modifier-1', 'modifier-2'] as const).find((slotId) => battleSlots[slotId] === null);
+
+        if (firstEmptyModifierSlot) {
+            assignCardToBattleSlot(cardId, firstEmptyModifierSlot);
+        }
     };
 
     const handleExecuteAttack = () => {
@@ -874,6 +909,7 @@ function App()
                         battleSlots={battleSlots}
                         queuedEnergyCost={queuedEnergyCost}
                         canExecuteAttack={canExecuteAttack}
+                        onHandCardClick={handleHandCardClick}
                         onHandCardDragStart={handleHandCardDragStart}
                         onBattleSlotDragOver={handleBattleSlotDragOver}
                         onBattleSlotDrop={handleBattleSlotDrop}
