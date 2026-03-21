@@ -1,201 +1,788 @@
 import type { DragEvent } from 'react';
 import { useEffect, useState } from 'react';
+import {
+    advanceBattleSession,
+    createBattleSession,
+    getNextReserveReadyInMs,
+    MAX_BATTLE_ENERGY,
+    MAX_VISIBLE_HAND_SIZE,
+    playBattleCards,
+    type BattleSession
+} from './battle';
+import { classDomains, combatCardMap, combatCards, type CombatCard } from './cards';
 
-type CombatCard = {
-    id: string;
-    name: string;
-    energy: number;
-    kind: 'attack' | 'passive';
+const MAX_DECK_SIZE = 8;
+const BATTLE_TICK_MS = 100;
+const cardTypeFilters = ['all', 'payload', 'modifier'] as const;
+const BATTLE_SLOT_IDS = ['payload', 'modifier-1', 'modifier-2'] as const;
+
+type CardTypeFilter = (typeof cardTypeFilters)[number];
+type BattleSlotId = (typeof BATTLE_SLOT_IDS)[number];
+type BattleSlots = Record<BattleSlotId, string | null>;
+
+const formatDomainName = (domain: string) => {
+    return domain.charAt(0).toUpperCase() + domain.slice(1);
 };
 
-type SlotId = 'attack-1' | 'attack-2';
-
-const combatCards: CombatCard[] = [
-    { id: 'card-1', name: 'Card 1 Name', energy: 2, kind: 'attack' },
-    { id: 'card-2', name: 'Card 2 Name', energy: 2, kind: 'attack' },
-    { id: 'card-3', name: 'Card 3 Name', energy: 2, kind: 'attack' },
-    { id: 'card-4', name: 'Card 4 Name', energy: 2, kind: 'passive' }
-];
-
-const progressStats = [
-    { label: 'Health', current: 100, max: 100, toneClass: 'bg-emerald-500' },
-    { label: 'Shields', current: 80, max: 80, toneClass: 'bg-sky-500' },
-    { label: 'Energy', current: 4, max: 10, toneClass: 'bg-amber-400' }
-];
-
-const formatTime = (elapsedSeconds: number) => {
-    const minutes = Math.floor(elapsedSeconds / 60);
-    const seconds = elapsedSeconds % 60;
-
-    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+const formatTypeName = (type: CombatCard['type']) => {
+    return type === 'payload' ? 'Payload' : 'Modifier';
 };
+
+const formatFilterLabel = (filter: CardTypeFilter) => {
+    return filter === 'all' ? 'All' : formatTypeName(filter);
+};
+
+const formatEnergy = (energy: number) => {
+    const roundedEnergy = Math.round(energy * 10) / 10;
+
+    return Number.isInteger(roundedEnergy) ? String(roundedEnergy) : roundedEnergy.toFixed(1);
+};
+
+const formatCooldown = (milliseconds: number | null) => {
+    if (milliseconds === null) {
+        return 'Ready';
+    }
+
+    return `${(milliseconds / 1000).toFixed(1)}s`;
+};
+
+const formatCardDetails = (card: CombatCard) => {
+    if (card.type === 'payload') {
+        return Object.entries(card.effect)
+            .map(([key, value]) => `${key}: ${value}`)
+            .join(' • ');
+    }
+
+    return Object.entries(card.modifier)
+        .map(([key, value]) => `${key}: ${value}`)
+        .join(' • ');
+};
+
+type CardButtonProps = {
+    card: CombatCard;
+    isSelected: boolean;
+    isDisabled: boolean;
+    onClick: (cardId: string) => void;
+};
+
+function CardButton({ card, isSelected, isDisabled, onClick }: CardButtonProps)
+{
+    return (
+        <button
+            type="button"
+            onClick={() => onClick(card.id)}
+            disabled={isDisabled}
+            className={`flex h-full flex-col gap-3 border-[3px] border-black p-4 text-left ${
+                isSelected ? 'bg-stone-200 shadow-[inset_0_0_0_2px_#000000]' : 'bg-white'
+            } ${
+                isDisabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer'
+            }`}
+            aria-pressed={isSelected}
+        >
+            <div className="flex items-start justify-between gap-3">
+                <div>
+                    <div className="text-xl font-semibold">{card.name}</div>
+                    <div className="text-xs font-semibold uppercase tracking-[0.2em]">
+                        {formatDomainName(card.domain)} · {formatTypeName(card.type)}
+                    </div>
+                </div>
+                <div className="flex shrink-0 flex-col items-end gap-2">
+                    {isSelected ? (
+                        <div className="border-2 border-current px-2 py-1 text-xs font-semibold uppercase">
+                            Selected
+                        </div>
+                    ) : null}
+                    <div className="border-2 border-current px-2 py-1 text-sm font-semibold">
+                        {card.energy} EN
+                    </div>
+                </div>
+            </div>
+
+            <div className="text-sm leading-6">{formatCardDetails(card)}</div>
+
+            <div className="mt-auto flex flex-wrap gap-2">
+                {card.tags.map((tag) => (
+                    <span key={tag} className="border-2 border-current px-2 py-1 text-xs font-semibold uppercase">
+                        {tag}
+                    </span>
+                ))}
+            </div>
+        </button>
+    );
+}
+
+type BattleHandCardProps = {
+    card: CombatCard;
+    isPlayable: boolean;
+    isAssigned: boolean;
+    onDragStart: (event: DragEvent<HTMLButtonElement>, cardId: string) => void;
+};
+
+function BattleHandCard({ card, isPlayable, isAssigned, onDragStart }: BattleHandCardProps)
+{
+    return (
+        <button
+            type="button"
+            draggable={isPlayable && !isAssigned}
+            onDragStart={(event) => onDragStart(event, card.id)}
+            disabled={!isPlayable}
+            className={`flex h-full flex-col gap-3 border-[3px] border-black p-4 text-left ${
+                isAssigned ? 'bg-stone-200 shadow-[inset_0_0_0_2px_#000000]' : 'bg-white'
+            } ${
+                isPlayable && !isAssigned ? 'cursor-grab' : 'cursor-not-allowed opacity-60'
+            }`}
+        >
+            <div className="flex items-start justify-between gap-3">
+                <div>
+                    <div className="text-xl font-semibold">{card.name}</div>
+                    <div className="text-xs font-semibold uppercase tracking-[0.2em]">
+                        {formatDomainName(card.domain)} · {formatTypeName(card.type)}
+                    </div>
+                </div>
+                <div className="border-2 border-current px-2 py-1 text-sm font-semibold">
+                    {card.energy} EN
+                </div>
+            </div>
+
+            <div className="text-sm leading-6">{formatCardDetails(card)}</div>
+
+            <div className="mt-auto flex flex-wrap gap-2">
+                {card.tags.map((tag) => (
+                    <span key={tag} className="border-2 border-current px-2 py-1 text-xs font-semibold uppercase">
+                        {tag}
+                    </span>
+                ))}
+            </div>
+
+            {isAssigned ? (
+                <div className="border-2 border-current px-2 py-1 text-xs font-semibold uppercase text-center">
+                    Queued
+                </div>
+            ) : null}
+        </button>
+    );
+}
+
+type SetupScreenProps = {
+    selectedDomain: string | null;
+    onDomainSelect: (domain: string) => void;
+    cardTypeFilter: CardTypeFilter;
+    onCardTypeFilterChange: (filter: CardTypeFilter) => void;
+    filteredAvailableCards: CombatCard[];
+    selectedCardIds: string[];
+    selectedCards: CombatCard[];
+    payloadCount: number;
+    modifierCount: number;
+    isDeckFull: boolean;
+    hasPayload: boolean;
+    hasModifier: boolean;
+    canStartBattle: boolean;
+    onCardSelect: (cardId: string) => void;
+    onSelectedCardRemove: (cardId: string) => void;
+    onStartBattle: () => void;
+};
+
+function SetupScreen({
+    selectedDomain,
+    onDomainSelect,
+    cardTypeFilter,
+    onCardTypeFilterChange,
+    filteredAvailableCards,
+    selectedCardIds,
+    selectedCards,
+    payloadCount,
+    modifierCount,
+    isDeckFull,
+    hasPayload,
+    hasModifier,
+    canStartBattle,
+    onCardSelect,
+    onSelectedCardRemove,
+    onStartBattle
+}: SetupScreenProps)
+{
+    return (
+        <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-[minmax(0,1.75fr)_340px]">
+            <div className="flex min-h-0 flex-col gap-4">
+                <section className="border-[3px] border-black p-3 sm:p-4">
+                    <div className="mb-4 flex items-center justify-between gap-3">
+                        <div>
+                            <div className="text-sm font-semibold uppercase tracking-[0.2em]">Domain</div>
+                            <div className="text-2xl font-semibold">Choose a class</div>
+                        </div>
+                        <div className="border-[3px] border-black px-3 py-2 text-sm font-semibold uppercase">
+                            {selectedDomain ? formatDomainName(selectedDomain) : 'Not selected'}
+                        </div>
+                    </div>
+
+                    <div className="grid gap-3 sm:grid-cols-2">
+                        {classDomains.map((domain) => {
+                            const isActive = selectedDomain === domain;
+
+                            return (
+                                <button
+                                    key={domain}
+                                    type="button"
+                                    onClick={() => onDomainSelect(domain)}
+                                    className={`border-[3px] border-black px-4 py-4 text-left ${
+                                        isActive ? 'bg-black text-white' : 'bg-white'
+                                    }`}
+                                >
+                                    <div className="text-xs font-semibold uppercase tracking-[0.2em]">Domain</div>
+                                    <div className="text-2xl font-semibold">{formatDomainName(domain)}</div>
+                                </button>
+                            );
+                        })}
+                    </div>
+                </section>
+
+                <section className="flex min-h-0 flex-1 flex-col border-[3px] border-black p-3 sm:p-4">
+                    <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+                        <div>
+                            <div className="text-sm font-semibold uppercase tracking-[0.2em]">Available Cards</div>
+                            <div className="text-2xl font-semibold">Select cards for your deck</div>
+                        </div>
+                        <div className="text-sm font-semibold uppercase">
+                            {selectedDomain ? `${filteredAvailableCards.length} shown` : 'Choose a domain to unlock cards'}
+                        </div>
+                    </div>
+
+                    {selectedDomain ? (
+                        <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+                            <div className="mb-3 flex flex-wrap gap-2">
+                                {cardTypeFilters.map((filter) => {
+                                    const isActive = cardTypeFilter === filter;
+
+                                    return (
+                                        <button
+                                            key={filter}
+                                            type="button"
+                                            onClick={() => onCardTypeFilterChange(filter)}
+                                            className={`border-[3px] border-black px-3 py-2 text-sm font-semibold uppercase ${
+                                                isActive ? 'bg-black text-white' : 'bg-white'
+                                            }`}
+                                        >
+                                            {formatFilterLabel(filter)}
+                                        </button>
+                                    );
+                                })}
+                            </div>
+
+                            <div className="grid gap-3 lg:grid-cols-2">
+                                {filteredAvailableCards.map((card) => {
+                                    const isSelected = selectedCardIds.includes(card.id);
+                                    const isDisabled = !isSelected && selectedCardIds.length >= MAX_DECK_SIZE;
+
+                                    return (
+                                        <CardButton
+                                            key={card.id}
+                                            card={card}
+                                            isSelected={isSelected}
+                                            isDisabled={isDisabled}
+                                            onClick={onCardSelect}
+                                        />
+                                    );
+                                })}
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="border-[3px] border-dashed border-black px-4 py-8 text-center text-lg font-semibold">
+                            Select a domain first.
+                        </div>
+                    )}
+                </section>
+            </div>
+
+            <aside className="flex min-h-0 flex-col gap-4">
+                <section className="flex min-h-0 flex-1 flex-col border-[3px] border-black p-3 sm:p-4">
+                    <div className="mb-4 flex items-end justify-between gap-3">
+                        <div>
+                            <div className="text-sm font-semibold uppercase tracking-[0.2em]">Selected Deck</div>
+                            <div className="text-2xl font-semibold">{selectedCards.length} / {MAX_DECK_SIZE} cards</div>
+                        </div>
+                        <div className="border-[3px] border-black px-3 py-2 text-sm font-semibold uppercase">
+                            {payloadCount} payload · {modifierCount} modifier
+                        </div>
+                    </div>
+
+                    <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+                        <div className="flex flex-col gap-3">
+                            {selectedCards.length > 0 ? (
+                                selectedCards.map((card, index) => (
+                                    <button
+                                        key={card.id}
+                                        type="button"
+                                        onClick={() => onSelectedCardRemove(card.id)}
+                                        className="flex items-center justify-between gap-3 border-[3px] border-black px-3 py-3 text-left"
+                                    >
+                                        <div>
+                                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">
+                                                Slot {index + 1} · {formatTypeName(card.type)}
+                                            </div>
+                                            <div className="text-lg font-semibold">{card.name}</div>
+                                        </div>
+                                        <div className="text-sm font-semibold uppercase">{card.energy} EN</div>
+                                    </button>
+                                ))
+                            ) : (
+                                <div className="border-[3px] border-dashed border-black px-4 py-8 text-center text-lg font-semibold">
+                                    No cards selected yet.
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </section>
+
+                <section className="border-[3px] border-black p-3 sm:p-4">
+                    <div className="mb-4 text-sm font-semibold uppercase tracking-[0.2em]">Validation</div>
+                    <div className="flex flex-col gap-3">
+                        <div className={`border-[3px] border-black px-3 py-3 font-semibold ${isDeckFull ? 'bg-black text-white' : 'bg-white'}`}>
+                            Exactly {MAX_DECK_SIZE} cards: {isDeckFull ? 'ready' : `${selectedCards.length} selected`}
+                        </div>
+                        <div className={`border-[3px] border-black px-3 py-3 font-semibold ${hasPayload ? 'bg-black text-white' : 'bg-white'}`}>
+                            At least one payload: {hasPayload ? 'ready' : 'missing'}
+                        </div>
+                        <div className={`border-[3px] border-black px-3 py-3 font-semibold ${hasModifier ? 'bg-black text-white' : 'bg-white'}`}>
+                            At least one modifier: {hasModifier ? 'ready' : 'missing'}
+                        </div>
+                    </div>
+
+                    <button
+                        type="button"
+                        onClick={onStartBattle}
+                        disabled={!canStartBattle}
+                        className={`mt-6 h-14 w-full border-[3px] border-black text-xl font-semibold ${
+                            canStartBattle ? 'bg-black text-white' : 'bg-white opacity-45'
+                        }`}
+                    >
+                        Start Battle
+                    </button>
+                </section>
+            </aside>
+        </div>
+    );
+}
+
+type BattleScreenProps = {
+    battleSession: BattleSession;
+    handCards: CombatCard[];
+    nextReadyInMs: number | null;
+    battleSlots: BattleSlots;
+    queuedEnergyCost: number;
+    canExecuteAttack: boolean;
+    onHandCardDragStart: (event: DragEvent<HTMLButtonElement>, cardId: string) => void;
+    onBattleSlotDragOver: (event: DragEvent<HTMLElement>) => void;
+    onBattleSlotDrop: (event: DragEvent<HTMLElement>, slotId: BattleSlotId) => void;
+    onClearBattleSlot: (slotId: BattleSlotId) => void;
+    onExecuteAttack: () => void;
+};
+
+function BattleScreen({
+    battleSession,
+    handCards,
+    nextReadyInMs,
+    battleSlots,
+    queuedEnergyCost,
+    canExecuteAttack,
+    onHandCardDragStart,
+    onBattleSlotDragOver,
+    onBattleSlotDrop,
+    onClearBattleSlot,
+    onExecuteAttack
+}: BattleScreenProps)
+{
+    const visibleSlots = Array.from({ length: MAX_VISIBLE_HAND_SIZE }, (_, index) => handCards[index] ?? null);
+    const assignedCardIds = Object.values(battleSlots).filter((cardId): cardId is string => cardId !== null);
+
+    const getSlotCard = (slotId: BattleSlotId) => {
+        const cardId = battleSlots[slotId];
+
+        return cardId ? combatCardMap.get(cardId) ?? null : null;
+    };
+
+    return (
+        <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-[minmax(0,1.75fr)_340px]">
+            <div className="flex min-h-0 flex-col gap-4">
+                <section className="border-[3px] border-black p-3 sm:p-4">
+                    <div className="grid gap-3 sm:grid-cols-3">
+                        <div className="border-[3px] border-black px-3 py-3">
+                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">Energy</div>
+                            <div className="text-3xl font-semibold">{formatEnergy(battleSession.energy)} / {MAX_BATTLE_ENERGY}</div>
+                        </div>
+                        <div className="border-[3px] border-black px-3 py-3">
+                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">Visible Hand</div>
+                            <div className="text-3xl font-semibold">{battleSession.handCardIds.length} / {MAX_VISIBLE_HAND_SIZE}</div>
+                        </div>
+                        <div className="border-[3px] border-black px-3 py-3">
+                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">Next Card</div>
+                            <div className="text-3xl font-semibold">{formatCooldown(nextReadyInMs)}</div>
+                        </div>
+                        <div className="border-[3px] border-black px-3 py-3">
+                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">Queued Cost</div>
+                            <div className="text-3xl font-semibold">{queuedEnergyCost} EN</div>
+                        </div>
+                    </div>
+                </section>
+
+                <section className="flex min-h-0 flex-1 flex-col border-[3px] border-black p-3 sm:p-4">
+                    <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+                        <div>
+                            <div className="text-sm font-semibold uppercase tracking-[0.2em]">Battle Hand</div>
+                            <div className="text-2xl font-semibold">Play cards from your 4-card cycle</div>
+                        </div>
+                        <div className="text-sm font-semibold uppercase">
+                            {battleSession.handCardIds.length < MAX_VISIBLE_HAND_SIZE && nextReadyInMs !== null
+                                ? `Next hidden card in ${formatCooldown(nextReadyInMs)}`
+                                : 'Drag visible cards into the queue'}
+                        </div>
+                    </div>
+
+                    <div className="grid min-h-0 flex-1 gap-3 overflow-y-auto pr-1 lg:grid-cols-2">
+                        {visibleSlots.map((card, index) => {
+                            if (card === null) {
+                                return (
+                                    <div
+                                        key={`empty-slot-${index}`}
+                                        className="flex min-h-[220px] items-center justify-center border-[3px] border-dashed border-black px-4 text-center text-lg font-semibold"
+                                    >
+                                        {nextReadyInMs !== null ? `Waiting ${formatCooldown(nextReadyInMs)}` : 'Hand slot ready'}
+                                    </div>
+                                );
+                            }
+
+                            return (
+                                <BattleHandCard
+                                    key={card.id}
+                                    card={card}
+                                    isPlayable={battleSession.energy >= card.energy}
+                                    isAssigned={assignedCardIds.includes(card.id)}
+                                    onDragStart={onHandCardDragStart}
+                                />
+                            );
+                        })}
+                    </div>
+                </section>
+            </div>
+
+            <aside className="flex min-h-0 flex-col gap-4">
+                <section className="border-[3px] border-black p-3 sm:p-4">
+                            <div className="mb-4 text-sm font-semibold uppercase tracking-[0.2em]">Attack Queue</div>
+                    <div className="flex flex-col gap-3">
+                        {BATTLE_SLOT_IDS.map((slotId) => {
+                            const card = getSlotCard(slotId);
+                            const label = slotId === 'payload'
+                                ? 'Payload Slot'
+                                : slotId === 'modifier-1'
+                                    ? 'Modifier Slot 1'
+                                    : 'Modifier Slot 2';
+
+                            return (
+                                <button
+                                    key={slotId}
+                                    type="button"
+                                    onClick={() => onClearBattleSlot(slotId)}
+                                    onDragOver={onBattleSlotDragOver}
+                                    onDrop={(event) => onBattleSlotDrop(event, slotId)}
+                                    className="flex min-h-[120px] flex-col items-start justify-center border-[3px] border-black px-3 py-3 text-left"
+                                >
+                                    <div className="text-xs font-semibold uppercase tracking-[0.2em]">{label}</div>
+                                    {card ? (
+                                        <>
+                                            <div className="mt-2 text-xl font-semibold">{card.name}</div>
+                                            <div className="text-sm font-semibold uppercase">
+                                                {formatTypeName(card.type)} · {card.energy} EN
+                                            </div>
+                                        </>
+                                    ) : (
+                                        <div className="mt-2 text-lg font-semibold opacity-65">
+                                            {slotId === 'payload' ? 'Drop a payload card' : 'Drop a modifier card'}
+                                        </div>
+                                    )}
+                                </button>
+                            );
+                        })}
+                    </div>
+
+                    <button
+                        type="button"
+                        onClick={onExecuteAttack}
+                        disabled={!canExecuteAttack}
+                        className={`mt-4 h-14 w-full border-[3px] border-black text-xl font-semibold ${
+                            canExecuteAttack ? 'bg-black text-white' : 'bg-white opacity-45'
+                        }`}
+                    >
+                        Attack
+                    </button>
+                </section>
+
+                <section className="border-[3px] border-black p-3 sm:p-4">
+                    <div className="mb-4 text-sm font-semibold uppercase tracking-[0.2em]">Cycle</div>
+                    <div className="flex flex-col gap-3">
+                        <div className="border-[3px] border-black px-3 py-3 font-semibold">
+                            Hidden reserve: {battleSession.reserveCardIds.length}
+                        </div>
+                        <div className="border-[3px] border-black px-3 py-3 font-semibold">
+                            Cooling cards: {battleSession.cooldownEntries.length}
+                        </div>
+                        <div className="border-[3px] border-black px-3 py-3 font-semibold">
+                            Next hidden card: {formatCooldown(nextReadyInMs)}
+                        </div>
+                    </div>
+                </section>
+
+                <section className="flex min-h-0 flex-1 flex-col border-[3px] border-black p-3 sm:p-4">
+                    <div className="mb-4 text-sm font-semibold uppercase tracking-[0.2em]">Battle Log</div>
+                    <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+                        <div className="flex flex-col gap-3">
+                            {battleSession.battleLog.map((entry, index) => (
+                                <div key={`${entry}-${index}`} className="border-[3px] border-black px-3 py-3 font-semibold">
+                                    {entry}
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </section>
+            </aside>
+        </div>
+    );
+}
 
 function App()
 {
-    const [elapsedSeconds, setElapsedSeconds] = useState(0);
-    const [attackSlots, setAttackSlots] = useState<Record<SlotId, string | null>>({
-        'attack-1': null,
-        'attack-2': null
+    const [selectedDomain, setSelectedDomain] = useState<string | null>(null);
+    const [selectedCardIds, setSelectedCardIds] = useState<string[]>([]);
+    const [cardTypeFilter, setCardTypeFilter] = useState<CardTypeFilter>('all');
+    const [battleSession, setBattleSession] = useState<BattleSession | null>(null);
+    const [battleSlots, setBattleSlots] = useState<BattleSlots>({
+        payload: null,
+        'modifier-1': null,
+        'modifier-2': null
     });
-    const [passiveSlotCardId, setPassiveSlotCardId] = useState<string | null>(null);
+
+    const availableCards = selectedDomain === null
+        ? []
+        : combatCards.filter((card) => card.domain === 'all' || card.domain === selectedDomain);
+    const filteredAvailableCards = cardTypeFilter === 'all'
+        ? availableCards
+        : availableCards.filter((card) => card.type === cardTypeFilter);
+    const selectedCards = selectedCardIds.flatMap((cardId) => {
+        const card = combatCardMap.get(cardId);
+
+        return card ? [card] : [];
+    });
+    const payloadCount = selectedCards.filter((card) => card.type === 'payload').length;
+    const modifierCount = selectedCards.filter((card) => card.type === 'modifier').length;
+    const isDeckFull = selectedCards.length === MAX_DECK_SIZE;
+    const hasPayload = payloadCount > 0;
+    const hasModifier = modifierCount > 0;
+    const canStartBattle = selectedDomain !== null && isDeckFull && hasPayload && hasModifier;
+    const battleHandCards = battleSession?.handCardIds.flatMap((cardId) => {
+        const card = combatCardMap.get(cardId);
+
+        return card ? [card] : [];
+    }) ?? [];
+    const nextReadyInMs = battleSession === null ? null : getNextReserveReadyInMs(battleSession, Date.now());
+    const isBattleActive = battleSession !== null;
+    const queuedCardIds = Object.values(battleSlots).filter((cardId): cardId is string => cardId !== null);
+    const queuedCards = queuedCardIds.flatMap((cardId) => {
+        const card = combatCardMap.get(cardId);
+
+        return card ? [card] : [];
+    });
+    const queuedEnergyCost = queuedCards.reduce((sum, card) => sum + card.energy, 0);
+    const hasQueuedPayload = battleSlots.payload !== null;
+    const canExecuteAttack = battleSession !== null
+        && hasQueuedPayload
+        && queuedEnergyCost <= battleSession.energy;
 
     useEffect(() => {
-        const timerId = window.setInterval(() => {
-            setElapsedSeconds((currentTime) => currentTime + 1);
-        }, 1000);
+        if (!isBattleActive) {
+            return;
+        }
+
+        const intervalId = window.setInterval(() => {
+            setBattleSession((currentSession) => {
+                if (currentSession === null) {
+                    return currentSession;
+                }
+
+                return advanceBattleSession(currentSession, Date.now(), combatCardMap);
+            });
+        }, BATTLE_TICK_MS);
 
         return () => {
-            window.clearInterval(timerId);
+            window.clearInterval(intervalId);
         };
-    }, []);
+    }, [isBattleActive]);
 
-    const handleDragStart = (event: DragEvent<HTMLButtonElement>, cardId: string) => {
+    useEffect(() => {
+        if (battleSession === null) {
+            return;
+        }
+
+        setBattleSlots((currentSlots) => {
+            let hasChanged = false;
+            const nextSlots = { ...currentSlots };
+
+            for (const slotId of BATTLE_SLOT_IDS) {
+                const cardId = currentSlots[slotId];
+
+                if (cardId !== null && !battleSession.handCardIds.includes(cardId)) {
+                    nextSlots[slotId] = null;
+                    hasChanged = true;
+                }
+            }
+
+            return hasChanged ? nextSlots : currentSlots;
+        });
+    }, [battleSession]);
+
+    const handleDomainSelect = (domain: string) => {
+        setSelectedDomain(domain);
+        setSelectedCardIds([]);
+        setCardTypeFilter('all');
+    };
+
+    const handleCardSelect = (cardId: string) => {
+        if (selectedDomain === null) {
+            return;
+        }
+
+        setSelectedCardIds((currentCardIds) => {
+            if (currentCardIds.includes(cardId)) {
+                return currentCardIds.filter((currentCardId) => currentCardId !== cardId);
+            }
+
+            if (currentCardIds.length >= MAX_DECK_SIZE) {
+                return currentCardIds;
+            }
+
+            return [...currentCardIds, cardId];
+        });
+    };
+
+    const handleSelectedCardRemove = (cardId: string) => {
+        setSelectedCardIds((currentCardIds) => currentCardIds.filter((currentCardId) => currentCardId !== cardId));
+    };
+
+    const handleStartBattle = () => {
+        if (!canStartBattle) {
+            return;
+        }
+
+        setBattleSession(createBattleSession(selectedCardIds, Date.now(), combatCardMap));
+        setBattleSlots({
+            payload: null,
+            'modifier-1': null,
+            'modifier-2': null
+        });
+    };
+
+    const handleHandCardDragStart = (event: DragEvent<HTMLButtonElement>, cardId: string) => {
         event.dataTransfer.setData('text/plain', cardId);
         event.dataTransfer.effectAllowed = 'move';
     };
 
-    const handleDragOver = (event: DragEvent<HTMLElement>) => {
+    const handleBattleSlotDragOver = (event: DragEvent<HTMLElement>) => {
         event.preventDefault();
         event.dataTransfer.dropEffect = 'move';
     };
 
-    const getCardById = (cardId: string | null) => {
-        return combatCards.find((card) => card.id === cardId) ?? null;
-    };
-    const passiveSlotCard = getCardById(passiveSlotCardId);
+    const handleBattleSlotDrop = (event: DragEvent<HTMLElement>, slotId: BattleSlotId) => {
+        event.preventDefault();
 
-    const assignAttackCard = (slotId: SlotId, cardId: string) => {
-        setAttackSlots((currentSlots) => ({
+        if (battleSession === null) {
+            return;
+        }
+
+        const cardId = event.dataTransfer.getData('text/plain');
+        const card = combatCardMap.get(cardId);
+
+        if (!card || !battleSession.handCardIds.includes(cardId)) {
+            return;
+        }
+
+        const expectsType = slotId === 'payload' ? 'payload' : 'modifier';
+
+        if (card.type !== expectsType) {
+            return;
+        }
+
+        setBattleSlots((currentSlots) => {
+            const nextSlots = { ...currentSlots };
+
+            for (const currentSlotId of BATTLE_SLOT_IDS) {
+                if (nextSlots[currentSlotId] === cardId) {
+                    nextSlots[currentSlotId] = null;
+                }
+            }
+
+            nextSlots[slotId] = cardId;
+
+            return nextSlots;
+        });
+    };
+
+    const handleClearBattleSlot = (slotId: BattleSlotId) => {
+        setBattleSlots((currentSlots) => ({
             ...currentSlots,
-            [slotId]: cardId
+            [slotId]: null
         }));
     };
 
-    const assignPassiveCard = (cardId: string) => {
-        setPassiveSlotCardId(cardId);
-    };
+    const handleExecuteAttack = () => {
+        setBattleSession((currentSession) => {
+            if (currentSession === null) {
+                return currentSession;
+            }
 
-    const handleAttackDrop = (event: DragEvent<HTMLElement>, slotId: SlotId) => {
-        event.preventDefault();
-        const cardId = event.dataTransfer.getData('text/plain');
+            return playBattleCards(currentSession, queuedCardIds, Date.now(), combatCardMap);
+        });
 
-        if (getCardById(cardId)) {
-            assignAttackCard(slotId, cardId);
-        }
-    };
-
-    const handlePassiveDrop = (event: DragEvent<HTMLElement>) => {
-        event.preventDefault();
-        const cardId = event.dataTransfer.getData('text/plain');
-
-        if (getCardById(cardId)) {
-            assignPassiveCard(cardId);
-        }
-    };
-
-    const handleAttack = () => {
-        setAttackSlots({
-            'attack-1': null,
-            'attack-2': null
+        setBattleSlots({
+            payload: null,
+            'modifier-1': null,
+            'modifier-2': null
         });
     };
 
     return (
-        <div id="app" className="min-h-screen bg-neutral-100 text-black">
-            <div className="flex min-h-screen w-full">
-                <div className="flex min-h-screen w-full flex-col justify-between overflow-hidden border-[3px] border-black bg-white p-4 sm:p-5">
-                    <div className="flex items-start justify-between gap-4">
-                        <div className="flex w-full max-w-[300px] flex-col gap-2.5">
-                            {progressStats.map((stat) => {
-                                const width = `${(stat.current / stat.max) * 100}%`;
-
-                                return (
-                                    <div key={stat.label} className="border-[3px] border-black bg-white px-3 py-2.5">
-                                        <div className="mb-1.5 flex items-center justify-between text-sm font-semibold sm:text-lg">
-                                            <span>{stat.label}</span>
-                                            <span>{stat.current}/{stat.max}</span>
-                                        </div>
-                                        <div className="h-2.5 border-2 border-black bg-white">
-                                            <div className={`h-full ${stat.toneClass}`} style={{ width }} />
-                                        </div>
-                                    </div>
-                                );
-                            })}
-                        </div>
-
-                        <div className="min-w-[110px] border-[3px] border-black bg-white px-3 py-2 text-center text-2xl font-semibold sm:min-w-[140px] sm:text-4xl">
-                            {formatTime(elapsedSeconds)}
-                        </div>
-                    </div>
-
-                    <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
-                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-3.5">
-                            {combatCards.map((card) => {
-                                return (
-                                    <button
-                                        key={card.id}
-                                        type="button"
-                                        draggable
-                                        onDragStart={(event) => handleDragStart(event, card.id)}
-                                        className="flex h-40 w-full min-w-0 flex-col justify-between border-[3px] border-black bg-white px-3 py-3 text-left sm:h-48 sm:w-40"
-                                    >
-                                        <span className="text-lg font-semibold">{card.energy} Energy</span>
-                                        <span className="text-xs font-semibold uppercase tracking-[0.2em]">{card.kind}</span>
-                                        <span className="text-center text-xl font-semibold leading-tight sm:text-2xl">{card.name}</span>
-                                    </button>
-                                );
-                            })}
-                        </div>
-
-                        <div className="ml-auto flex w-full max-w-[500px] items-stretch gap-3">
-                                <div
-                                    onDragOver={handleDragOver}
-                                    onDrop={handlePassiveDrop}
-                                    className={`flex h-40 w-full items-center justify-center border-[3px] border-black bg-white px-3 text-center text-lg font-semibold sm:h-48 sm:w-40 sm:text-xl ${
-                                        passiveSlotCardId ? 'opacity-45' : 'opacity-100'
-                                    }`}
-                                >
-                                    {passiveSlotCard ? (
-                                        <div className="flex flex-col items-center justify-center gap-2">
-                                            <span className="text-base font-semibold sm:text-lg">{passiveSlotCard.energy} Energy</span>
-                                            <span className="text-xs font-semibold uppercase tracking-[0.2em]">{passiveSlotCard.kind}</span>
-                                            <span>{passiveSlotCard.name}</span>
-                                        </div>
-                                    ) : (
-                                        'Card Passive Slot 1'
-                                    )}
-                                </div>
-
-                                <div className="flex h-40 flex-1 flex-col gap-3 sm:h-48">
-                                    <div className="grid min-h-0 flex-1 grid-cols-2 gap-3">
-                                        <div
-                                            onDragOver={handleDragOver}
-                                            onDrop={(event) => handleAttackDrop(event, 'attack-1')}
-                                            className="flex h-full items-center justify-center border-[3px] border-black bg-white px-3 text-center text-lg font-semibold sm:text-xl"
-                                        >
-                                            {getCardById(attackSlots['attack-1'])?.name ?? 'Card Attack Slot 1'}
-                                        </div>
-
-                                        <div
-                                            onDragOver={handleDragOver}
-                                            onDrop={(event) => handleAttackDrop(event, 'attack-2')}
-                                            className="flex h-full items-center justify-center border-[3px] border-black bg-white px-3 text-center text-lg font-semibold sm:text-xl"
-                                        >
-                                            {getCardById(attackSlots['attack-2'])?.name ?? 'Card Attack Slot 2'}
-                                        </div>
-                                    </div>
-
-                                    <button
-                                        type="button"
-                                        onClick={handleAttack}
-                                        className="col-span-2 h-9 border-[3px] border-black bg-white text-xl font-semibold sm:h-12"
-                                    >
-                                        Attack
-                                    </button>
-                                </div>
-                        </div>
-                    </div>
-                </div>
+        <div id="app" className="h-screen overflow-hidden bg-stone-100 text-black">
+            <div className="flex h-full w-full flex-col gap-4 border-[3px] border-black bg-white p-3 sm:p-4">
+                {battleSession === null ? (
+                    <SetupScreen
+                        selectedDomain={selectedDomain}
+                        onDomainSelect={handleDomainSelect}
+                        cardTypeFilter={cardTypeFilter}
+                        onCardTypeFilterChange={setCardTypeFilter}
+                        filteredAvailableCards={filteredAvailableCards}
+                        selectedCardIds={selectedCardIds}
+                        selectedCards={selectedCards}
+                        payloadCount={payloadCount}
+                        modifierCount={modifierCount}
+                        isDeckFull={isDeckFull}
+                        hasPayload={hasPayload}
+                        hasModifier={hasModifier}
+                        canStartBattle={canStartBattle}
+                        onCardSelect={handleCardSelect}
+                        onSelectedCardRemove={handleSelectedCardRemove}
+                        onStartBattle={handleStartBattle}
+                    />
+                ) : (
+                    <BattleScreen
+                        battleSession={battleSession}
+                        handCards={battleHandCards}
+                        nextReadyInMs={nextReadyInMs}
+                        battleSlots={battleSlots}
+                        queuedEnergyCost={queuedEnergyCost}
+                        canExecuteAttack={canExecuteAttack}
+                        onHandCardDragStart={handleHandCardDragStart}
+                        onBattleSlotDragOver={handleBattleSlotDragOver}
+                        onBattleSlotDrop={handleBattleSlotDrop}
+                        onClearBattleSlot={handleClearBattleSlot}
+                        onExecuteAttack={handleExecuteAttack}
+                    />
+                )}
             </div>
         </div>
     );
