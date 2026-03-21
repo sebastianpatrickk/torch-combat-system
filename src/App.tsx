@@ -11,18 +11,21 @@ import {
     playBattleCards,
     type BattleSession
 } from './battle';
+import { applyDamageToEnemy, resolveStackDamage, type BattleEnemyState, type AppliedDamageResult, type ResolvedStackDamage } from './combat';
 import { classDomains, combatCardMap, combatCards, type CombatCard } from './cards';
 
 const MAX_DECK_SIZE = 8;
 const BATTLE_TICK_MS = 100;
 const cardTypeFilters = ['all', 'payload', 'modifier'] as const;
-const BATTLE_SLOT_IDS = ['payload', 'modifier-1', 'modifier-2'] as const;
 const TRAINING_DUMMY_IDS = ['dummy-1', 'dummy-2', 'dummy-3'] as const;
+const MAX_TARGET_PAYLOADS = 1;
+const MAX_TARGET_MODIFIERS = 2;
+const TRAINING_DUMMY_MAX_HP = 100;
 
 type CardTypeFilter = (typeof cardTypeFilters)[number];
-type BattleSlotId = (typeof BATTLE_SLOT_IDS)[number];
-type BattleSlots = Record<BattleSlotId, string | null>;
 type TrainingDummyId = (typeof TRAINING_DUMMY_IDS)[number];
+type BattleTargetStacks = Record<TrainingDummyId, string[]>;
+type BattleEnemies = Record<TrainingDummyId, BattleEnemyState>;
 
 const TRAINING_DUMMIES: ReadonlyArray<{
     id: TrainingDummyId;
@@ -51,6 +54,26 @@ const TRAINING_DUMMIES: ReadonlyArray<{
 ] as const;
 
 const DEFAULT_TRAINING_DUMMY_ID: TrainingDummyId = 'dummy-1';
+
+const createEmptyTargetStacks = (): BattleTargetStacks => ({
+    'dummy-1': [],
+    'dummy-2': [],
+    'dummy-3': []
+});
+
+const createInitialBattleEnemies = (): BattleEnemies => {
+    return TRAINING_DUMMIES.reduce((enemies, dummy) => {
+        enemies[dummy.id] = {
+            id: dummy.id,
+            label: dummy.label,
+            maxHp: TRAINING_DUMMY_MAX_HP,
+            currentHp: TRAINING_DUMMY_MAX_HP,
+            isDead: false
+        };
+
+        return enemies;
+    }, {} as BattleEnemies);
+};
 
 const formatDomainName = (domain: string) => {
     return domain.charAt(0).toUpperCase() + domain.slice(1);
@@ -90,6 +113,10 @@ const getTrainingDummyLabel = (targetId: TrainingDummyId) => {
     return TRAINING_DUMMIES.find((dummy) => dummy.id === targetId)?.label ?? 'Training Dummy';
 };
 
+const getFirstAliveTargetId = (battleEnemies: BattleEnemies) => {
+    return TRAINING_DUMMY_IDS.find((targetId) => !battleEnemies[targetId].isDead) ?? null;
+};
+
 const formatCardDetails = (card: CombatCard) => {
     if (card.type === 'payload') {
         return Object.entries(card.effect)
@@ -100,6 +127,114 @@ const formatCardDetails = (card: CombatCard) => {
     return Object.entries(card.modifier)
         .map(([key, value]) => `${key}: ${value}`)
         .join(' • ');
+};
+
+const buildCombatLogEntries = (
+    targetLabel: string,
+    resolvedDamage: ResolvedStackDamage,
+    appliedDamage: AppliedDamageResult
+) => {
+    const entries: string[] = [];
+    const detailParts: string[] = [];
+
+    if (resolvedDamage.hitCount > 1) {
+        detailParts.push(`${resolvedDamage.hitCount} hits`);
+    }
+
+    if (Math.abs(resolvedDamage.damageMultiplier - 1) > 0.001) {
+        detailParts.push(`x${resolvedDamage.damageMultiplier.toFixed(2)}`);
+    }
+
+    if (resolvedDamage.payloadCard !== null) {
+        const detailText = detailParts.length > 0 ? ` (${detailParts.join(', ')})` : '';
+
+        if (appliedDamage.actualDamage > 0) {
+            entries.push(
+                `${resolvedDamage.payloadCard.name} hit ${targetLabel} for ${appliedDamage.actualDamage} damage${detailText}${appliedDamage.defeated ? ' and defeated it' : ''}.`
+            );
+        } else {
+            entries.push(`${resolvedDamage.payloadCard.name} dealt no damage to ${targetLabel}${detailText}.`);
+        }
+    }
+
+    const ignoredTypes = [...resolvedDamage.ignoredEffectTypes, ...resolvedDamage.ignoredModifierTypes];
+
+    if (ignoredTypes.length > 0) {
+        entries.push(`Ignored extras: ${ignoredTypes.join(', ')}.`);
+    }
+
+    return entries;
+};
+
+const getCardInitials = (cardName: string) => {
+    const words = cardName
+        .split(/\s+/)
+        .map((word) => word.trim())
+        .filter(Boolean);
+
+    if (words.length >= 2) {
+        return `${words[0][0] ?? ''}${words[1][0] ?? ''}`.toUpperCase();
+    }
+
+    return cardName.slice(0, 2).toUpperCase();
+};
+
+const getCardToneClasses = (card: CombatCard) => {
+    return card.type === 'payload'
+        ? 'bg-[#fcf3d7] text-black'
+        : 'bg-[#e6edf9] text-black';
+};
+
+const getStackedTargetId = (battleTargetStacks: BattleTargetStacks) => {
+    return TRAINING_DUMMY_IDS.find((targetId) => battleTargetStacks[targetId].length > 0) ?? null;
+};
+
+const getCardTargetId = (battleTargetStacks: BattleTargetStacks, cardId: string) => {
+    return TRAINING_DUMMY_IDS.find((targetId) => battleTargetStacks[targetId].includes(cardId)) ?? null;
+};
+
+const getTargetStackCounts = (cardIds: string[]) => {
+    return cardIds.reduce((counts, cardId) => {
+        const card = combatCardMap.get(cardId);
+
+        if (!card) {
+            return counts;
+        }
+
+        if (card.type === 'payload') {
+            return {
+                ...counts,
+                payloads: counts.payloads + 1
+            };
+        }
+
+        return {
+            ...counts,
+            modifiers: counts.modifiers + 1
+        };
+    }, { payloads: 0, modifiers: 0 });
+};
+
+const orderTargetStack = (cardIds: string[]) => {
+    const payloadCardIds = cardIds.filter((cardId) => combatCardMap.get(cardId)?.type === 'payload');
+    const modifierCardIds = cardIds.filter((cardId) => combatCardMap.get(cardId)?.type === 'modifier');
+
+    return [...payloadCardIds.slice(0, MAX_TARGET_PAYLOADS), ...modifierCardIds.slice(0, MAX_TARGET_MODIFIERS)];
+};
+
+const canAddCardToTargetStack = (cardIds: string[], card: CombatCard) => {
+    const dedupedCardIds = orderTargetStack([...new Set(cardIds)]);
+    const counts = getTargetStackCounts(dedupedCardIds);
+
+    if (dedupedCardIds.length >= MAX_TARGET_PAYLOADS + MAX_TARGET_MODIFIERS) {
+        return false;
+    }
+
+    if (card.type === 'payload') {
+        return counts.payloads < MAX_TARGET_PAYLOADS;
+    }
+
+    return counts.modifiers < MAX_TARGET_MODIFIERS;
 };
 
 type CardButtonProps = {
@@ -155,7 +290,7 @@ function CardButton({ card, isSelected, isDisabled, onClick }: CardButtonProps)
     );
 }
 
-type BattleHandCardProps = {
+type BattleTokenCardProps = {
     card: CombatCard;
     isPlayable: boolean;
     isAssigned: boolean;
@@ -163,48 +298,81 @@ type BattleHandCardProps = {
     onDragStart: (event: DragEvent<HTMLButtonElement>, cardId: string) => void;
 };
 
-function BattleHandCard({ card, isPlayable, isAssigned, onClick, onDragStart }: BattleHandCardProps)
+function BattleTokenCard({ card, isPlayable, isAssigned, onClick, onDragStart }: BattleTokenCardProps)
 {
+    const isInteractive = isPlayable || isAssigned;
+
     return (
         <button
             type="button"
-            draggable={isPlayable && !isAssigned}
-            onClick={() => onClick(card.id)}
-            onDragStart={(event) => onDragStart(event, card.id)}
-            disabled={!isPlayable}
-            className={`flex h-full min-h-[180px] flex-col gap-2 border-[3px] border-black p-3 text-left ${
-                isAssigned ? 'bg-stone-200 shadow-[inset_0_0_0_2px_#000000]' : 'bg-white'
+            draggable={isPlayable}
+            onClick={() => {
+                if (isInteractive) {
+                    onClick(card.id);
+                }
+            }}
+            onDragStart={(event) => {
+                if (!isPlayable) {
+                    event.preventDefault();
+                    return;
+                }
+
+                onDragStart(event, card.id);
+            }}
+            aria-pressed={isAssigned}
+            className={`group relative flex h-[116px] w-[96px] shrink-0 flex-col justify-between overflow-visible border-[3px] border-black p-2 text-left transition-transform ${
+                getCardToneClasses(card)
             } ${
-                isPlayable && !isAssigned ? 'cursor-grab' : 'cursor-not-allowed opacity-60'
-            }`}
+                isInteractive ? 'cursor-pointer hover:-translate-y-1' : 'cursor-not-allowed opacity-45'
+            } ${isAssigned ? 'shadow-[inset_0_0_0_3px_#000000]' : ''}`}
         >
             <div className="flex items-start justify-between gap-2">
-                <div>
-                    <div className="text-lg font-semibold leading-tight">{card.name}</div>
-                    <div className="text-[11px] font-semibold uppercase tracking-[0.16em]">
-                        {formatDomainName(card.domain)} · {formatTypeName(card.type)}
+                <span className="border-2 border-current px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.18em]">
+                    {card.type === 'payload' ? 'PL' : 'MD'}
+                </span>
+                <span className="text-xs font-semibold">{card.energy}</span>
+            </div>
+
+            <div className="flex flex-1 items-center justify-center">
+                <div className="text-4xl font-black uppercase tracking-tight">
+                    {getCardInitials(card.name)}
+                </div>
+            </div>
+
+            <div className="flex items-end justify-between gap-2">
+                <span className="text-[9px] font-semibold uppercase tracking-[0.18em]">
+                    {formatDomainName(card.domain)}
+                </span>
+                {isAssigned ? (
+                    <span className="border-2 border-current px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.18em]">
+                        Queued
+                    </span>
+                ) : null}
+            </div>
+
+            <div className="pointer-events-none absolute bottom-full left-1/2 z-40 mb-3 hidden w-56 -translate-x-1/2 flex-col gap-2 border-[3px] border-black bg-white p-3 text-black shadow-[6px_6px_0_0_#000000] group-hover:flex group-focus-visible:flex">
+                <div className="flex items-start justify-between gap-3">
+                    <div>
+                        <div className="text-base font-semibold leading-tight">{card.name}</div>
+                        <div className="text-[11px] font-semibold uppercase tracking-[0.16em]">
+                            {formatDomainName(card.domain)} · {formatTypeName(card.type)}
+                        </div>
+                    </div>
+                    <div className="border-2 border-black px-2 py-1 text-xs font-semibold">
+                        {card.energy} EN
                     </div>
                 </div>
-                <div className="border-2 border-current px-2 py-1 text-xs font-semibold">
-                    {card.energy} EN
+
+                <div className="text-xs leading-5">{formatCardDetails(card)}</div>
+
+                <div className="flex flex-wrap gap-1.5">
+                    {card.tags.map((tag) => (
+                        <span key={tag} className="border-2 border-black px-2 py-1 text-[10px] font-semibold uppercase">
+                            {tag}
+                        </span>
+                    ))}
                 </div>
             </div>
-
-            <div className="text-xs leading-5">{formatCardDetails(card)}</div>
-
-            <div className="mt-auto flex flex-wrap gap-1.5">
-                {card.tags.map((tag) => (
-                    <span key={tag} className="border-2 border-current px-2 py-1 text-[10px] font-semibold uppercase">
-                        {tag}
-                    </span>
-                ))}
-            </div>
-
-            {isAssigned ? (
-                <div className="border-2 border-current px-2 py-1 text-[10px] font-semibold uppercase text-center">
-                    Queued
-                </div>
-            ) : null}
         </button>
     );
 }
@@ -217,35 +385,26 @@ function NextCardPreview({ card }: NextCardPreviewProps)
 {
     if (card === null) {
         return (
-            <div className="flex min-h-[136px] items-center justify-center border-[3px] border-dashed border-black px-4 text-center text-base font-semibold">
-                No next card available
+            <div className="flex min-h-[88px] items-center justify-center border-[3px] border-dashed border-black px-3 text-center text-sm font-semibold">
+                No next card
             </div>
         );
     }
 
     return (
-        <div className="flex min-h-[136px] flex-col gap-2 border-[3px] border-black bg-white p-3 text-left">
+        <div className={`flex min-h-[88px] flex-col justify-between border-[3px] border-black p-3 ${getCardToneClasses(card)}`}>
             <div className="flex items-start justify-between gap-2">
                 <div>
                     <div className="text-lg font-semibold leading-tight">{card.name}</div>
                     <div className="text-[11px] font-semibold uppercase tracking-[0.16em]">
-                        {formatDomainName(card.domain)} · {formatTypeName(card.type)}
+                        {formatTypeName(card.type)}
                     </div>
                 </div>
                 <div className="border-2 border-current px-2 py-1 text-xs font-semibold">
                     {card.energy} EN
                 </div>
             </div>
-
             <div className="text-xs leading-5">{formatCardDetails(card)}</div>
-
-            <div className="mt-auto flex flex-wrap gap-1.5">
-                {card.tags.map((tag) => (
-                    <span key={tag} className="border-2 border-current px-2 py-1 text-[10px] font-semibold uppercase">
-                        {tag}
-                    </span>
-                ))}
-            </div>
         </div>
     );
 }
@@ -337,35 +496,92 @@ function BattlefieldFlower({ style }: BattlefieldFlowerProps)
     );
 }
 
+type EnemyStackPreviewProps = {
+    cards: CombatCard[];
+};
+
+function EnemyStackPreview({ cards }: EnemyStackPreviewProps)
+{
+    if (cards.length === 0) {
+        return null;
+    }
+
+    return (
+        <div className="absolute left-1/2 top-[58px] z-30 flex -translate-x-1/2 items-end gap-1">
+            {cards.map((card, index) => (
+                <div
+                    key={card.id}
+                    className={`flex h-11 w-11 items-center justify-center border-[3px] border-black text-sm font-black uppercase shadow-[3px_3px_0_0_#000000] ${getCardToneClasses(card, false)}`}
+                    style={{
+                        marginLeft: index === 0 ? 0 : -8,
+                        transform: `translateY(${index * -8}px)`
+                    }}
+                >
+                    {getCardInitials(card.name)}
+                </div>
+            ))}
+        </div>
+    );
+}
+
 type BattlefieldUnitProps = {
     label: string;
     healthLabel: string;
     role: 'player' | 'dummy';
     style: CSSProperties;
+    stackedCards?: CombatCard[];
+    healthRatio?: number;
     isSelected?: boolean;
+    isDead?: boolean;
     onSelect?: () => void;
+    onDragOverCard?: (event: DragEvent<HTMLButtonElement>) => void;
+    onDropCard?: (event: DragEvent<HTMLButtonElement>) => void;
 };
 
-function BattlefieldUnit({ label, healthLabel, role, style, isSelected = false, onSelect }: BattlefieldUnitProps)
+function BattlefieldUnit({
+    label,
+    healthLabel,
+    role,
+    style,
+    stackedCards = [],
+    healthRatio = 1,
+    isSelected = false,
+    isDead = false,
+    onSelect,
+    onDragOverCard,
+    onDropCard
+}: BattlefieldUnitProps)
 {
     const unitContent = (
         <div className="relative flex flex-col items-center">
+            <EnemyStackPreview cards={stackedCards} />
+
             <div className="mb-3 w-[124px]">
                 <div className="mb-1 border-[3px] border-black bg-white/90 px-2 py-1 text-center text-sm font-semibold">
                     {healthLabel}
                 </div>
                 <div className="h-5 border-[3px] border-black bg-[#4f0808] p-[2px]">
-                    <div className="h-full w-full bg-[#de2a2a]" />
+                    <div
+                        className={`h-full ${isDead ? 'bg-[#767676]' : 'bg-[#de2a2a]'}`}
+                        style={{ width: `${Math.max(0, Math.min(1, healthRatio)) * 100}%` }}
+                    />
                 </div>
             </div>
 
             <div className="relative flex h-[132px] w-[108px] items-end justify-center">
-                {isSelected ? (
+                {isSelected && !isDead ? (
                     <>
                         <div className="absolute left-2 top-3 h-5 w-5 border-l-[4px] border-t-[4px] border-black" />
                         <div className="absolute right-2 top-3 h-5 w-5 border-r-[4px] border-t-[4px] border-black" />
                         <div className="absolute bottom-4 left-2 h-5 w-5 border-b-[4px] border-l-[4px] border-black" />
                         <div className="absolute bottom-4 right-2 h-5 w-5 border-b-[4px] border-r-[4px] border-black" />
+                    </>
+                ) : null}
+
+                {isDead ? (
+                    <>
+                        <div className="absolute left-6 top-6 h-1.5 w-16 rotate-45 bg-black" />
+                        <div className="absolute left-6 top-6 h-1.5 w-16 -rotate-45 bg-black" />
                     </>
                 ) : null}
 
@@ -402,8 +618,11 @@ function BattlefieldUnit({ label, healthLabel, role, style, isSelected = false, 
         return (
             <button
                 type="button"
+                disabled={isDead}
                 onClick={onSelect}
-                className={`absolute -translate-x-1/2 -translate-y-1/2 ${isSelected ? 'scale-[1.03]' : 'hover:scale-[1.02]'}`}
+                onDragOver={onDragOverCard}
+                onDrop={onDropCard}
+                className={`absolute -translate-x-1/2 -translate-y-1/2 ${isDead ? 'cursor-not-allowed opacity-55 saturate-0' : isSelected ? 'scale-[1.03]' : 'hover:scale-[1.02]'}`}
                 style={style}
             >
                 {unitContent}
@@ -459,7 +678,7 @@ function SetupScreen({
     return (
         <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-[minmax(0,1.75fr)_340px]">
             <div className="flex min-h-0 flex-col gap-4">
-                <section className="border-[3px] border-black p-3 sm:p-4">
+                <section className="border-[3px] border-black bg-white p-3 sm:p-4">
                     <div className="mb-4 flex items-center justify-between gap-3">
                         <div>
                             <div className="text-sm font-semibold uppercase tracking-[0.2em]">Domain</div>
@@ -491,7 +710,7 @@ function SetupScreen({
                     </div>
                 </section>
 
-                <section className="flex min-h-0 flex-1 flex-col border-[3px] border-black p-3 sm:p-4">
+                <section className="flex min-h-0 flex-1 flex-col border-[3px] border-black bg-white p-3 sm:p-4">
                     <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
                         <div>
                             <div className="text-sm font-semibold uppercase tracking-[0.2em]">Available Cards</div>
@@ -549,7 +768,7 @@ function SetupScreen({
             </div>
 
             <aside className="flex min-h-0 flex-col gap-4">
-                <section className="flex min-h-0 flex-1 flex-col border-[3px] border-black p-3 sm:p-4">
+                <section className="flex min-h-0 flex-1 flex-col border-[3px] border-black bg-white p-3 sm:p-4">
                     <div className="mb-4 flex items-end justify-between gap-3">
                         <div>
                             <div className="text-sm font-semibold uppercase tracking-[0.2em]">Selected Deck</div>
@@ -588,7 +807,7 @@ function SetupScreen({
                     </div>
                 </section>
 
-                <section className="border-[3px] border-black p-3 sm:p-4">
+                <section className="border-[3px] border-black bg-white p-3 sm:p-4">
                     <div className="mb-4 text-sm font-semibold uppercase tracking-[0.2em]">Validation</div>
                     <div className="flex flex-col gap-3">
                         <div className={`border-[3px] border-black px-3 py-3 font-semibold ${isDeckFull ? 'bg-black text-white' : 'bg-white'}`}>
@@ -620,6 +839,8 @@ function SetupScreen({
 
 type BattleScreenProps = {
     battleSession: BattleSession;
+    battleEnemies: BattleEnemies;
+    allEnemiesDefeated: boolean;
     payloadHandCard: CombatCard | null;
     supportHandCards: CombatCard[];
     nextCard: CombatCard | null;
@@ -627,20 +848,21 @@ type BattleScreenProps = {
     battleTimerLabel: string;
     elixirPhaseLabel: string;
     selectedTargetId: TrainingDummyId;
-    battleSlots: BattleSlots;
+    battleTargetStacks: BattleTargetStacks;
     queuedEnergyCost: number;
     canExecuteAttack: boolean;
     onTargetSelect: (targetId: TrainingDummyId) => void;
     onHandCardClick: (cardId: string) => void;
     onHandCardDragStart: (event: DragEvent<HTMLButtonElement>, cardId: string) => void;
-    onBattleSlotDragOver: (event: DragEvent<HTMLElement>) => void;
-    onBattleSlotDrop: (event: DragEvent<HTMLElement>, slotId: BattleSlotId) => void;
-    onClearBattleSlot: (slotId: BattleSlotId) => void;
+    onDummyDragOver: (event: DragEvent<HTMLButtonElement>) => void;
+    onDummyDrop: (event: DragEvent<HTMLButtonElement>, targetId: TrainingDummyId) => void;
     onExecuteAttack: () => void;
 };
 
 function BattleScreen({
     battleSession,
+    battleEnemies,
+    allEnemiesDefeated,
     payloadHandCard,
     supportHandCards,
     nextCard,
@@ -648,31 +870,38 @@ function BattleScreen({
     battleTimerLabel,
     elixirPhaseLabel,
     selectedTargetId,
-    battleSlots,
+    battleTargetStacks,
     queuedEnergyCost,
     canExecuteAttack,
     onTargetSelect,
     onHandCardClick,
     onHandCardDragStart,
-    onBattleSlotDragOver,
-    onBattleSlotDrop,
-    onClearBattleSlot,
+    onDummyDragOver,
+    onDummyDrop,
     onExecuteAttack
 }: BattleScreenProps)
 {
-    const assignedCardIds = Object.values(battleSlots).filter((cardId): cardId is string => cardId !== null);
-    const supportSlots = Array.from({ length: MAX_VISIBLE_HAND_SIZE - 1 }, (_, index) => supportHandCards[index] ?? null);
+    const assignedCardIds = Object.values(battleTargetStacks).flat();
     const selectedTargetLabel = getTrainingDummyLabel(selectedTargetId);
+    const stackedTargetId = getStackedTargetId(battleTargetStacks);
+    const queuedCards = (stackedTargetId ? battleTargetStacks[stackedTargetId] : []).flatMap((cardId) => {
+        const card = combatCardMap.get(cardId);
 
-    const getSlotCard = (slotId: BattleSlotId) => {
-        const cardId = battleSlots[slotId];
-
-        return cardId ? combatCardMap.get(cardId) ?? null : null;
-    };
+        return card ? [card] : [];
+    });
+    const attackTargetLabel = allEnemiesDefeated
+        ? 'Cleared'
+        : stackedTargetId
+            ? getTrainingDummyLabel(stackedTargetId)
+            : selectedTargetLabel;
+    const handCards = [payloadHandCard, ...supportHandCards]
+        .filter((card): card is CombatCard => card !== null)
+        .slice(0, MAX_VISIBLE_HAND_SIZE);
+    const recentBattleLog = battleSession.battleLog.slice(0, 2);
 
     return (
-        <div className="flex min-h-0 flex-1 overflow-hidden border-[3px] border-black bg-black">
-            <section className="relative min-h-0 flex-1 overflow-hidden bg-[#7fd03e]">
+        <div className="h-full w-full overflow-hidden bg-[#7fd03e] text-black">
+            <section className="relative h-full w-full overflow-hidden bg-[#7fd03e]">
                 <div className="absolute inset-x-0 top-0 h-[18%] bg-[#92e34c]" />
                 <div className="absolute inset-x-0 bottom-0 h-[30%] bg-[#73c337]" />
 
@@ -709,6 +938,7 @@ function BattleScreen({
                 <BattlefieldUnit
                     label="You"
                     healthLabel="100/100"
+                    healthRatio={1}
                     role="player"
                     style={{ left: '32%', top: '53%' }}
                 />
@@ -717,177 +947,132 @@ function BattleScreen({
                     <BattlefieldUnit
                         key={dummy.id}
                         label={dummy.label}
-                        healthLabel={dummy.healthLabel}
+                        healthLabel={`${battleEnemies[dummy.id].currentHp}/${battleEnemies[dummy.id].maxHp}`}
+                        healthRatio={battleEnemies[dummy.id].currentHp / battleEnemies[dummy.id].maxHp}
                         role="dummy"
                         style={dummy.style}
+                        stackedCards={battleTargetStacks[dummy.id].flatMap((cardId) => {
+                            const card = combatCardMap.get(cardId);
+
+                            return card ? [card] : [];
+                        })}
                         isSelected={selectedTargetId === dummy.id}
+                        isDead={battleEnemies[dummy.id].isDead}
                         onSelect={() => onTargetSelect(dummy.id)}
+                        onDragOverCard={onDummyDragOver}
+                        onDropCard={(event) => onDummyDrop(event, dummy.id)}
                     />
                 ))}
-                <div className="absolute left-3 top-3 z-30 right-[88px] xl:right-[332px]">
-                    <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
-                        <div className="border-[3px] border-black bg-[#fff8dd]/95 px-3 py-2 backdrop-blur-sm">
+
+                {allEnemiesDefeated ? (
+                    <div className="absolute left-1/2 top-[22%] z-30 -translate-x-1/2 border-[4px] border-black bg-[#fff8dd]/96 px-6 py-4 text-center shadow-[8px_8px_0_0_#000000]">
+                        <div className="text-sm font-semibold uppercase tracking-[0.2em]">Battle Cleared</div>
+                        <div className="text-3xl font-black uppercase">All Dummies Defeated</div>
+                    </div>
+                ) : null}
+
+                <div className="absolute left-5 top-5 z-30 right-24 lg:right-[348px]">
+                    <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                        <div className="border-[3px] border-black bg-[#fff8dd]/92 px-3 py-2 backdrop-blur-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Energy</div>
                             <div className="text-xl font-semibold">{formatEnergy(battleSession.energy)} / {MAX_BATTLE_ENERGY}</div>
                         </div>
-                        <div className="border-[3px] border-black bg-[#fff8dd]/95 px-3 py-2 backdrop-blur-sm">
+                        <div className="border-[3px] border-black bg-[#fff8dd]/92 px-3 py-2 backdrop-blur-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Battle Time</div>
                             <div className="text-xl font-semibold">{battleTimerLabel}</div>
                         </div>
-                        <div className="border-[3px] border-black bg-[#fff8dd]/95 px-3 py-2 backdrop-blur-sm">
+                        <div className="border-[3px] border-black bg-[#fff8dd]/92 px-3 py-2 backdrop-blur-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Elixir</div>
                             <div className="text-lg font-semibold">{elixirPhaseLabel}</div>
                         </div>
-                        <div className="border-[3px] border-black bg-[#fff8dd]/95 px-3 py-2 backdrop-blur-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Target</div>
-                            <div className="text-lg font-semibold">{selectedTargetLabel}</div>
+                        <div className="border-[3px] border-black bg-[#fff8dd]/92 px-3 py-2 backdrop-blur-sm">
+                            <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Queue</div>
+                            <div className="text-lg font-semibold">{queuedCards.length} / 3 cards</div>
                         </div>
                     </div>
                 </div>
 
-                <aside className="absolute bottom-3 right-3 z-30 flex w-[300px] max-w-[calc(100vw-24px)] flex-col gap-3 xl:top-24">
-                    <section className="border-[3px] border-black bg-[#efe5c4]/95 p-3 backdrop-blur-sm">
-                        <div className="mb-3 text-[11px] font-semibold uppercase tracking-[0.18em]">Attack Stack</div>
-                        <div className="mb-3 border-[3px] border-black bg-[#fff8dd] px-3 py-2">
-                            <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Queued Cost</div>
-                            <div className="text-2xl font-semibold">{queuedEnergyCost} EN</div>
+                <aside className="absolute bottom-5 right-5 z-30 flex w-[320px] max-w-[calc(100vw-40px)] flex-col gap-3">
+                    <section className="border-[3px] border-black bg-[#efe5c4]/94 p-3 backdrop-blur-sm">
+                        <div className="mb-3 flex items-center justify-between gap-3">
+                            <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Target Stack</div>
+                            <div className="text-xs font-semibold uppercase">{attackTargetLabel}</div>
                         </div>
 
-                        <div className="flex flex-col gap-2">
-                            {BATTLE_SLOT_IDS.map((slotId) => {
-                                const card = getSlotCard(slotId);
-                                const label = slotId === 'payload'
-                                    ? 'Payload'
-                                    : slotId === 'modifier-1'
-                                        ? 'Modifier 1'
-                                        : 'Modifier 2';
+                        <div className="mb-3 border-[3px] border-black bg-white px-3 py-3">
+                            <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Active Stack</div>
+                            <div className="mt-2 flex min-h-12 flex-wrap gap-2">
+                                {(stackedTargetId ? battleTargetStacks[stackedTargetId] : []).length > 0 ? (
+                                    (stackedTargetId ? battleTargetStacks[stackedTargetId] : []).map((cardId) => {
+                                        const card = combatCardMap.get(cardId);
 
-                                return (
-                                    <button
-                                        key={slotId}
-                                        type="button"
-                                        onClick={() => onClearBattleSlot(slotId)}
-                                        onDragOver={onBattleSlotDragOver}
-                                        onDrop={(event) => onBattleSlotDrop(event, slotId)}
-                                        className="flex min-h-[84px] flex-col items-start justify-center border-[3px] border-black bg-white px-3 py-3 text-left"
-                                    >
-                                        <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">{label}</div>
-                                        {card ? (
-                                            <>
-                                                <div className="mt-1 text-lg font-semibold leading-tight">{card.name}</div>
-                                                <div className="text-xs font-semibold uppercase">
-                                                    {formatTypeName(card.type)} · {card.energy} EN
-                                                </div>
-                                            </>
-                                        ) : (
-                                            <div className="mt-1 text-base font-semibold opacity-65">
-                                                {slotId === 'payload' ? 'Drop a payload card' : 'Drop a modifier card'}
+                                        if (!card) {
+                                            return null;
+                                        }
+
+                                        return (
+                                            <div
+                                                key={card.id}
+                                                className={`flex h-10 w-10 items-center justify-center border-[3px] border-black text-sm font-black uppercase ${getCardToneClasses(card)}`}
+                                            >
+                                                {getCardInitials(card.name)}
                                             </div>
-                                        )}
-                                    </button>
-                                );
-                            })}
+                                        );
+                                    })
+                                ) : (
+                                    <div className="text-sm font-semibold opacity-65">
+                                        Drop or click cards onto a dummy.
+                                    </div>
+                                )}
+                            </div>
                         </div>
 
                         <button
                             type="button"
                             onClick={onExecuteAttack}
                             disabled={!canExecuteAttack}
-                            className={`mt-3 h-12 w-full border-[3px] border-black text-lg font-semibold ${
+                            className={`h-12 w-full border-[3px] border-black text-lg font-semibold ${
                                 canExecuteAttack ? 'bg-black text-white' : 'bg-white opacity-45'
                             }`}
                         >
-                            Attack {selectedTargetLabel}
+                            Attack {attackTargetLabel} · {queuedEnergyCost} EN
                         </button>
                     </section>
+                </aside>
 
-                    <section className="border-[3px] border-black bg-[#efe5c4]/95 p-3 backdrop-blur-sm">
-                        <div className="mb-3 text-[11px] font-semibold uppercase tracking-[0.18em]">Cycle</div>
-                        <div className="mb-3 grid gap-2 sm:grid-cols-2">
-                            <div className="border-[3px] border-black bg-white px-3 py-2 font-semibold">
-                                Hand: {getVisibleHandCardIds(battleSession).length} / {MAX_VISIBLE_HAND_SIZE}
-                            </div>
-                            <div className="border-[3px] border-black bg-white px-3 py-2 font-semibold">
-                                Refill: {formatCooldown(nextRefillInMs)}
+                <section className="absolute bottom-5 left-5 right-[337px] z-30">
+                    <div className="flex max-w-full items-end gap-3">
+                        <div className="w-fit max-w-full border-[3px] border-black bg-[#efe5c4]/94 p-3 backdrop-blur-sm">
+                            <div className="max-w-full overflow-x-auto overflow-y-visible pb-1">
+                                <div className="flex min-w-max gap-3">
+                                    {handCards.map((card) => (
+                                    <BattleTokenCard
+                                        key={card.id}
+                                        card={card}
+                                        isPlayable={!allEnemiesDefeated && battleSession.energy >= card.energy}
+                                        isAssigned={assignedCardIds.includes(card.id)}
+                                        onClick={onHandCardClick}
+                                        onDragStart={onHandCardDragStart}
+                                    />
+                                    ))}
+                                </div>
                             </div>
                         </div>
-                        <div className="mb-3">
-                            <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.18em]">Next Card</div>
+
+                        <div className="hidden w-[260px] shrink-0 border-[3px] border-black bg-[#efe5c4]/94 p-3 backdrop-blur-sm xl:block">
+                            <div className="mb-2 flex items-center justify-between gap-3">
+                                <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Next Card</div>
+                                <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">
+                                    {formatCooldown(nextRefillInMs)}
+                                </div>
+                            </div>
                             <NextCardPreview card={nextCard} />
-                        </div>
-                        <div className="max-h-[96px] overflow-y-auto pr-1">
-                            <div className="flex flex-col gap-2">
-                                {battleSession.battleLog.map((entry, index) => (
+                            <div className="mt-3 flex flex-col gap-2">
+                                {recentBattleLog.map((entry, index) => (
                                     <div key={`${entry}-${index}`} className="border-[3px] border-black bg-white px-3 py-2 text-sm font-semibold">
                                         {entry}
                                     </div>
                                 ))}
-                            </div>
-                        </div>
-                    </section>
-                </aside>
-
-                <section className="absolute bottom-3 left-3 z-30 right-[315px] hidden xl:block">
-                    <div className="border-[3px] border-black bg-[#efe5c4]/95 p-3 backdrop-blur-sm">
-                        <div className="mb-3 flex items-end justify-between gap-3">
-                            <div>
-                                <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Battle Hand</div>
-                                <div className="text-xl font-semibold">Payload + support cycle</div>
-                            </div>
-                            <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-right">
-                                {battleSession.pendingRefillCount > 0 && nextRefillInMs !== null
-                                    ? `Next support in ${formatCooldown(nextRefillInMs)}`
-                                    : 'Drag or click cards into the stack'}
-                            </div>
-                        </div>
-
-                        <div className="overflow-x-auto pb-1">
-                            <div className="flex min-w-max gap-3">
-                                <div className="flex w-[180px] shrink-0 flex-col border-[3px] border-black bg-white p-3">
-                                    <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.18em]">Payload</div>
-                                    {payloadHandCard === null ? (
-                                        <div className="flex min-h-[180px] flex-1 items-center justify-center border-[3px] border-dashed border-black px-4 text-center text-base font-semibold">
-                                            No payload card
-                                        </div>
-                                    ) : (
-                                        <BattleHandCard
-                                            card={payloadHandCard}
-                                            isPlayable={battleSession.energy >= payloadHandCard.energy}
-                                            isAssigned={assignedCardIds.includes(payloadHandCard.id)}
-                                            onClick={onHandCardClick}
-                                            onDragStart={onHandCardDragStart}
-                                        />
-                                    )}
-                                </div>
-
-                                {supportSlots.map((card, index) => {
-                                    if (card === null) {
-                                        return (
-                                            <div
-                                                key={`support-slot-${index}`}
-                                                className="flex w-[180px] shrink-0 flex-col border-[3px] border-black bg-white p-3"
-                                            >
-                                                <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.18em]">Support {index + 1}</div>
-                                                <div className="flex min-h-[180px] flex-1 items-center justify-center border-[3px] border-dashed border-black px-4 text-center text-base font-semibold">
-                                                    {nextRefillInMs !== null ? `Waiting ${formatCooldown(nextRefillInMs)}` : 'Support slot ready'}
-                                                </div>
-                                            </div>
-                                        );
-                                    }
-
-                                    return (
-                                        <div key={card.id} className="flex w-[180px] shrink-0 flex-col border-[3px] border-black bg-white p-3">
-                                            <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.18em]">Support {index + 1}</div>
-                                            <BattleHandCard
-                                                card={card}
-                                                isPlayable={battleSession.energy >= card.energy}
-                                                isAssigned={assignedCardIds.includes(card.id)}
-                                                onClick={onHandCardClick}
-                                                onDragStart={onHandCardDragStart}
-                                            />
-                                        </div>
-                                    );
-                                })}
                             </div>
                         </div>
                     </div>
@@ -903,12 +1088,9 @@ function App()
     const [selectedCardIds, setSelectedCardIds] = useState<string[]>([]);
     const [cardTypeFilter, setCardTypeFilter] = useState<CardTypeFilter>('all');
     const [battleSession, setBattleSession] = useState<BattleSession | null>(null);
+    const [battleEnemies, setBattleEnemies] = useState<BattleEnemies>(createInitialBattleEnemies);
     const [selectedTargetId, setSelectedTargetId] = useState<TrainingDummyId>(DEFAULT_TRAINING_DUMMY_ID);
-    const [battleSlots, setBattleSlots] = useState<BattleSlots>({
-        payload: null,
-        'modifier-1': null,
-        'modifier-2': null
-    });
+    const [battleTargetStacks, setBattleTargetStacks] = useState<BattleTargetStacks>(createEmptyTargetStacks);
 
     const availableCards = selectedDomain === null
         ? []
@@ -943,18 +1125,21 @@ function App()
     const currentElixirPhase = battleSession === null ? null : getCurrentElixirPhase(battleSession, now);
     const battleTimerLabel = battleSession === null ? '00:00' : formatBattleTime(now - battleSession.battleStartedAt);
     const isBattleActive = battleSession !== null;
-    const queuedCardIds = Object.values(battleSlots).filter((cardId): cardId is string => cardId !== null);
+    const stackedTargetId = getStackedTargetId(battleTargetStacks);
+    const queuedCardIds = stackedTargetId ? battleTargetStacks[stackedTargetId] : [];
     const queuedCards = queuedCardIds.flatMap((cardId) => {
         const card = combatCardMap.get(cardId);
 
         return card ? [card] : [];
     });
     const queuedEnergyCost = queuedCards.reduce((sum, card) => sum + card.energy, 0);
-    const hasQueuedPayload = battleSlots.payload !== null;
+    const hasQueuedPayload = queuedCards.some((card) => card.type === 'payload');
+    const attackTargetLabel = stackedTargetId ? getTrainingDummyLabel(stackedTargetId) : getTrainingDummyLabel(selectedTargetId);
+    const allEnemiesDefeated = TRAINING_DUMMY_IDS.every((targetId) => battleEnemies[targetId].isDead);
     const canExecuteAttack = battleSession !== null
+        && !allEnemiesDefeated
         && hasQueuedPayload
         && queuedEnergyCost <= battleSession.energy;
-    const selectedTargetLabel = getTrainingDummyLabel(selectedTargetId);
 
     useEffect(() => {
         if (!isBattleActive) {
@@ -981,22 +1166,36 @@ function App()
             return;
         }
 
-        setBattleSlots((currentSlots) => {
+        const visibleHandCardIds = getVisibleHandCardIds(battleSession);
+
+        setBattleTargetStacks((currentStacks) => {
             let hasChanged = false;
-            const nextSlots = { ...currentSlots };
+            const nextStacks = createEmptyTargetStacks();
 
-            for (const slotId of BATTLE_SLOT_IDS) {
-                const cardId = currentSlots[slotId];
+            for (const targetId of TRAINING_DUMMY_IDS) {
+                const nextCardIds = currentStacks[targetId].filter((cardId) => {
+                    return visibleHandCardIds.includes(cardId) && !battleEnemies[targetId].isDead;
+                });
 
-                if (cardId !== null && !getVisibleHandCardIds(battleSession).includes(cardId)) {
-                    nextSlots[slotId] = null;
-                    hasChanged = true;
-                }
+                nextStacks[targetId] = nextCardIds;
+                hasChanged = hasChanged || nextCardIds.length !== currentStacks[targetId].length;
             }
 
-            return hasChanged ? nextSlots : currentSlots;
+            return hasChanged ? nextStacks : currentStacks;
         });
-    }, [battleSession]);
+    }, [battleEnemies, battleSession]);
+
+    useEffect(() => {
+        if (battleSession === null || allEnemiesDefeated || !battleEnemies[selectedTargetId].isDead) {
+            return;
+        }
+
+        const firstAliveTargetId = getFirstAliveTargetId(battleEnemies);
+
+        if (firstAliveTargetId !== null) {
+            setSelectedTargetId(firstAliveTargetId);
+        }
+    }, [allEnemiesDefeated, battleEnemies, battleSession, selectedTargetId]);
 
     const handleDomainSelect = (domain: string) => {
         setSelectedDomain(domain);
@@ -1031,13 +1230,10 @@ function App()
             return;
         }
 
+        setBattleEnemies(createInitialBattleEnemies());
         setSelectedTargetId(DEFAULT_TRAINING_DUMMY_ID);
+        setBattleTargetStacks(createEmptyTargetStacks());
         setBattleSession(createBattleSession(selectedCardIds, Date.now(), combatCardMap));
-        setBattleSlots({
-            payload: null,
-            'modifier-1': null,
-            'modifier-2': null
-        });
     };
 
     const handleHandCardDragStart = (event: DragEvent<HTMLButtonElement>, cardId: string) => {
@@ -1045,13 +1241,13 @@ function App()
         event.dataTransfer.effectAllowed = 'move';
     };
 
-    const handleBattleSlotDragOver = (event: DragEvent<HTMLElement>) => {
+    const handleDummyDragOver = (event: DragEvent<HTMLButtonElement>) => {
         event.preventDefault();
         event.dataTransfer.dropEffect = 'move';
     };
 
-    const assignCardToBattleSlot = (cardId: string, slotId: BattleSlotId) => {
-        if (battleSession === null) {
+    const assignCardToTargetStack = (cardId: string, targetId: TrainingDummyId) => {
+        if (battleSession === null || battleEnemies[targetId].isDead || allEnemiesDefeated) {
             return;
         }
 
@@ -1061,86 +1257,105 @@ function App()
             return;
         }
 
-        const expectsType = slotId === 'payload' ? 'payload' : 'modifier';
+        setSelectedTargetId(targetId);
+        setBattleTargetStacks((currentStacks) => {
+            const currentTargetId = getCardTargetId(currentStacks, cardId);
+            const stackedTargetId = getStackedTargetId(currentStacks);
+            const shouldClearOtherTarget = stackedTargetId !== null && stackedTargetId !== targetId;
+            const baseStacks = shouldClearOtherTarget ? createEmptyTargetStacks() : {
+                'dummy-1': [...currentStacks['dummy-1']],
+                'dummy-2': [...currentStacks['dummy-2']],
+                'dummy-3': [...currentStacks['dummy-3']]
+            };
+            const targetCardIds = baseStacks[targetId].filter((currentCardId) => currentCardId !== cardId);
 
-        if (card.type !== expectsType) {
-            return;
-        }
-
-        setBattleSlots((currentSlots) => {
-            const nextSlots = { ...currentSlots };
-
-            for (const currentSlotId of BATTLE_SLOT_IDS) {
-                if (nextSlots[currentSlotId] === cardId) {
-                    nextSlots[currentSlotId] = null;
-                }
+            if (currentTargetId !== null && currentTargetId === targetId && currentStacks[targetId].includes(cardId)) {
+                return currentStacks;
             }
 
-            nextSlots[slotId] = cardId;
+            if (!canAddCardToTargetStack(targetCardIds, card)) {
+                return currentStacks;
+            }
 
-            return nextSlots;
+            baseStacks[targetId] = orderTargetStack([...targetCardIds, cardId]);
+
+            return baseStacks;
         });
     };
 
-    const handleBattleSlotDrop = (event: DragEvent<HTMLElement>, slotId: BattleSlotId) => {
+    const handleDummyDrop = (event: DragEvent<HTMLButtonElement>, targetId: TrainingDummyId) => {
         event.preventDefault();
-
-        assignCardToBattleSlot(event.dataTransfer.getData('text/plain'), slotId);
-    };
-
-    const handleClearBattleSlot = (slotId: BattleSlotId) => {
-        setBattleSlots((currentSlots) => ({
-            ...currentSlots,
-            [slotId]: null
-        }));
+        assignCardToTargetStack(event.dataTransfer.getData('text/plain'), targetId);
     };
 
     const handleHandCardClick = (cardId: string) => {
-        const assignedSlotId = BATTLE_SLOT_IDS.find((slotId) => battleSlots[slotId] === cardId);
-
-        if (assignedSlotId) {
-            handleClearBattleSlot(assignedSlotId);
+        if (allEnemiesDefeated || battleEnemies[selectedTargetId].isDead) {
             return;
         }
 
-        const card = combatCardMap.get(cardId);
+        const assignedTargetId = getCardTargetId(battleTargetStacks, cardId);
 
-        if (!card || battleSession === null || !getVisibleHandCardIds(battleSession).includes(cardId)) {
+        if (assignedTargetId !== null && assignedTargetId === selectedTargetId) {
+            setBattleTargetStacks((currentStacks) => ({
+                ...currentStacks,
+                [assignedTargetId]: currentStacks[assignedTargetId].filter((currentCardId) => currentCardId !== cardId)
+            }));
             return;
         }
 
-        if (card.type === 'payload') {
-            assignCardToBattleSlot(cardId, 'payload');
-            return;
-        }
-
-        const firstEmptyModifierSlot = (['modifier-1', 'modifier-2'] as const).find((slotId) => battleSlots[slotId] === null);
-
-        if (firstEmptyModifierSlot) {
-            assignCardToBattleSlot(cardId, firstEmptyModifierSlot);
-        }
+        assignCardToTargetStack(cardId, selectedTargetId);
     };
 
     const handleExecuteAttack = () => {
+        if (battleSession === null || stackedTargetId === null) {
+            return;
+        }
+
+        const targetEnemy = battleEnemies[stackedTargetId];
+
+        if (!targetEnemy || targetEnemy.isDead) {
+            return;
+        }
+
+        const resolvedDamage = resolveStackDamage(queuedCardIds, combatCardMap);
+        const appliedDamage = applyDamageToEnemy(targetEnemy, resolvedDamage);
+        const combatLogEntries = buildCombatLogEntries(targetEnemy.label, resolvedDamage, appliedDamage);
+        const attackNow = Date.now();
+
+        setBattleEnemies((currentEnemies) => ({
+            ...currentEnemies,
+            [stackedTargetId]: appliedDamage.enemy
+        }));
+
         setBattleSession((currentSession) => {
             if (currentSession === null) {
                 return currentSession;
             }
 
-            return playBattleCards(currentSession, queuedCardIds, selectedTargetLabel, Date.now(), combatCardMap);
+            const playedSession = playBattleCards(currentSession, queuedCardIds, attackTargetLabel, attackNow, combatCardMap);
+            const nextBattleLog = [...combatLogEntries, ...playedSession.battleLog.filter((entry, index) => index !== 0)];
+
+            return {
+                ...playedSession,
+                battleLog: nextBattleLog.slice(0, 5)
+            };
         });
 
-        setBattleSlots({
-            payload: null,
-            'modifier-1': null,
-            'modifier-2': null
-        });
+        setBattleTargetStacks(createEmptyTargetStacks());
+    };
+
+    const handleTargetSelect = (targetId: TrainingDummyId) => {
+        if (battleEnemies[targetId].isDead) {
+            return;
+        }
+
+        setSelectedTargetId(targetId);
     };
 
     return (
-        <div id="app" className="h-screen overflow-hidden bg-stone-100 text-black">
-            <div className="flex h-full w-full flex-col gap-4 border-[3px] border-black bg-white p-3 sm:p-4">
-                {battleSession === null ? (
+        <div id="app" className="h-screen w-screen overflow-hidden bg-[#7fd03e] text-black">
+            {battleSession === null ? (
+                <div className="flex h-full w-full flex-col bg-stone-100 p-3 sm:p-4">
                     <SetupScreen
                         selectedDomain={selectedDomain}
                         onDomainSelect={handleDomainSelect}
@@ -1159,29 +1374,30 @@ function App()
                         onSelectedCardRemove={handleSelectedCardRemove}
                         onStartBattle={handleStartBattle}
                     />
-                ) : (
-                    <BattleScreen
-                        battleSession={battleSession}
-                        payloadHandCard={payloadHandCard}
-                        supportHandCards={supportHandCards}
-                        nextCard={nextCard}
-                        nextRefillInMs={nextRefillInMs}
-                        battleTimerLabel={battleTimerLabel}
-                        elixirPhaseLabel={currentElixirPhase?.label ?? 'Single Elixir'}
-                        selectedTargetId={selectedTargetId}
-                        battleSlots={battleSlots}
-                        queuedEnergyCost={queuedEnergyCost}
-                        canExecuteAttack={canExecuteAttack}
-                        onTargetSelect={setSelectedTargetId}
-                        onHandCardClick={handleHandCardClick}
-                        onHandCardDragStart={handleHandCardDragStart}
-                        onBattleSlotDragOver={handleBattleSlotDragOver}
-                        onBattleSlotDrop={handleBattleSlotDrop}
-                        onClearBattleSlot={handleClearBattleSlot}
-                        onExecuteAttack={handleExecuteAttack}
-                    />
-                )}
-            </div>
+                </div>
+            ) : (
+                <BattleScreen
+                    battleSession={battleSession}
+                    battleEnemies={battleEnemies}
+                    allEnemiesDefeated={allEnemiesDefeated}
+                    payloadHandCard={payloadHandCard}
+                    supportHandCards={supportHandCards}
+                    nextCard={nextCard}
+                    nextRefillInMs={nextRefillInMs}
+                    battleTimerLabel={battleTimerLabel}
+                    elixirPhaseLabel={currentElixirPhase?.label ?? 'Single Elixir'}
+                    selectedTargetId={selectedTargetId}
+                    battleTargetStacks={battleTargetStacks}
+                    queuedEnergyCost={queuedEnergyCost}
+                    canExecuteAttack={canExecuteAttack}
+                    onTargetSelect={handleTargetSelect}
+                    onHandCardClick={handleHandCardClick}
+                    onHandCardDragStart={handleHandCardDragStart}
+                    onDummyDragOver={handleDummyDragOver}
+                    onDummyDrop={handleDummyDrop}
+                    onExecuteAttack={handleExecuteAttack}
+                />
+            )}
         </div>
     );
 }
