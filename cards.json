@@ -1,0 +1,443 @@
+{
+    "cards": [
+        {
+            "id": "knight_stab",
+            "name": "Stab",
+            "domain": "knight",
+            "type": "payload",
+            "energy": 3,
+            "tags": [
+                "physical",
+                "melee"
+            ],
+            "effect": {
+                "type": "damage",
+                "value": 18
+            }
+        },
+        {
+            "id": "knight_slash",
+            "name": "Slash",
+            "domain": "knight",
+            "type": "payload",
+            "energy": 2,
+            "tags": [
+                "physical",
+                "melee"
+            ],
+            "effect": {
+                "type": "damage",
+                "value": 14
+            }
+        },
+        {
+            "id": "knight_cleave",
+            "name": "Cleave",
+            "domain": "knight",
+            "type": "payload",
+            "energy": 4,
+            "tags": [
+                "physical",
+                "melee",
+                "aoe"
+            ],
+            "effect": {
+                "type": "damage",
+                "value": 20
+            }
+        },
+        {
+            "id": "knight_shield_bash",
+            "name": "Shield Bash",
+            "domain": "knight",
+            "type": "payload",
+            "energy": 2,
+            "tags": [
+                "physical",
+                "control"
+            ],
+            "effect": {
+                "type": "damage_stun",
+                "value": 10
+            }
+        },
+        {
+            "id": "knight_lunge",
+            "name": "Lunge",
+            "domain": "knight",
+            "type": "payload",
+            "energy": 3,
+            "tags": [
+                "physical",
+                "gap_close"
+            ],
+            "effect": {
+                "type": "damage",
+                "value": 16
+            }
+        },
+        {
+            "id": "all_punch",
+            "name": "Punch",
+            "domain": "all",
+            "type": "payload",
+            "energy": 2,
+            "tags": [
+                "physical",
+                "unarmed"
+            ],
+            "effect": {
+                "type": "damage",
+                "value": 10
+            }
+        },
+        {
+            "id": "all_kick",
+            "name": "Kick",
+            "domain": "all",
+            "type": "payload",
+            "energy": 3,
+            "tags": [
+                "physical",
+                "control"
+            ],
+            "effect": {
+                "type": "damage_knockback",
+                "value": 12
+            }
+        },
+        {
+            "id": "all_bite",
+            "name": "Bite",
+            "domain": "all",
+            "type": "payload",
+            "energy": 1,
+            "tags": [
+                "physical"
+            ],
+            "effect": {
+                "type": "damage",
+                "value": 6
+            }
+        },
+        {
+            "id": "knight_shrapnels",
+            "name": "Shrapnels",
+            "domain": "knight",
+            "type": "modifier",
+            "energy": 3,
+            "tags": [
+                "aoe"
+            ],
+            "modifier": {
+                "type": "add_splash",
+                "value": 8
+            }
+        },
+        {
+            "id": "knight_titan",
+            "name": "Titan",
+            "domain": "knight",
+            "type": "modifier",
+            "energy": 2,
+            "tags": [
+                "power"
+            ],
+            "modifier": {
+                "type": "multiply_damage",
+                "value": 1.5
+            }
+        },
+        {
+            "id": "knight_sharp",
+            "name": "Sharp",
+            "domain": "knight",
+            "type": "modifier",
+            "energy": 4,
+            "tags": [
+                "bleed"
+            ],
+            "modifier": {
+                "type": "bleed",
+                "duration": 3
+            }
+        },
+        {
+            "id": "all_heavy",
+            "name": "Heavy",
+            "domain": "all",
+            "type": "modifier",
+            "energy": 2,
+            "tags": [
+                "power"
+            ],
+            "modifier": {
+                "type": "multiply_damage",
+                "value": 1.3
+            }
+        },
+        {
+            "id": "all_double",
+            "name": "Double",
+            "domain": "all",
+            "type": "modifier",
+            "energy": 4,
+            "tags": [
+                "repeat"
+            ],
+            "modifier": {
+                "type": "repeat",
+                "times": 1
+            }
+        },
+        {
+            "id": "knight_crushing",
+            "name": "Crushing",
+            "domain": "knight",
+            "type": "modifier",
+            "energy": 3,
+            "tags": [
+                "armor_break"
+            ],
+            "modifier": {
+                "type": "armor_break",
+                "value": 0.5
+            }
+        },
+        {
+            "id": "knight_guarded",
+            "name": "Guarded",
+            "domain": "knight",
+            "type": "modifier",
+            "energy": 2,
+            "tags": [
+                "defense"
+            ],
+            "modifier": {
+                "type": "gain_shield",
+                "value": 10
+            }
+        },
+        {
+            "id": "wizard_fire_bolt",
+            "name": "Fire Bolt",
+            "domain": "wizard",
+            "type": "payload",
+            "energy": 2,
+            "tags": [
+                "magic",
+                "fire",
+                "projectile"
+            ],
+            "effect": {
+                "type": "damage",
+                "value": 16
+            }
+        },
+        {
+            "id": "wizard_ice_shard",
+            "name": "Ice Shard",
+            "domain": "wizard",
+            "type": "payload",
+            "energy": 2,
+            "tags": [
+                "magic",
+                "ice"
+            ],
+            "effect": {
+                "type": "damage_slow",
+                "value": 14
+            }
+        },
+        {
+            "id": "wizard_lightning_arc",
+            "name": "Lightning Arc",
+            "domain": "wizard",
+            "type": "payload",
+            "energy": 3,
+            "tags": [
+                "magic",
+                "lightning",
+                "chain"
+            ],
+            "effect": {
+                "type": "damage_chain",
+                "value": 15
+            }
+        },
+        {
+            "id": "wizard_arcane_blast",
+            "name": "Arcane Blast",
+            "domain": "wizard",
+            "type": "payload",
+            "energy": 3,
+            "tags": [
+                "magic",
+                "arcane"
+            ],
+            "effect": {
+                "type": "damage",
+                "value": 18
+            }
+        },
+        {
+            "id": "wizard_poison_cloud",
+            "name": "Poison Cloud",
+            "domain": "wizard",
+            "type": "payload",
+            "energy": 4,
+            "tags": [
+                "magic",
+                "poison",
+                "aoe"
+            ],
+            "effect": {
+                "type": "damage_dot",
+                "value": 12
+            }
+        },
+        {
+            "id": "wizard_blink",
+            "name": "Blink",
+            "domain": "wizard",
+            "type": "payload",
+            "energy": 2,
+            "tags": [
+                "magic",
+                "utility"
+            ],
+            "effect": {
+                "type": "teleport"
+            }
+        },
+        {
+            "id": "wizard_mana_shield",
+            "name": "Mana Shield",
+            "domain": "wizard",
+            "type": "payload",
+            "energy": 3,
+            "tags": [
+                "magic",
+                "defense"
+            ],
+            "effect": {
+                "type": "shield",
+                "value": 15
+            }
+        },
+        {
+            "id": "wizard_burning",
+            "name": "Burning",
+            "domain": "wizard",
+            "type": "modifier",
+            "energy": 2,
+            "tags": [
+                "fire"
+            ],
+            "modifier": {
+                "type": "burn",
+                "duration": 3
+            }
+        },
+        {
+            "id": "wizard_freezing",
+            "name": "Freezing",
+            "domain": "wizard",
+            "type": "modifier",
+            "energy": 2,
+            "tags": [
+                "ice"
+            ],
+            "modifier": {
+                "type": "freeze_chance",
+                "value": 0.3
+            }
+        },
+        {
+            "id": "wizard_overload",
+            "name": "Overload",
+            "domain": "wizard",
+            "type": "modifier",
+            "energy": 3,
+            "tags": [
+                "power",
+                "risk"
+            ],
+            "modifier": {
+                "type": "multiply_damage",
+                "value": 1.8
+            }
+        },
+        {
+            "id": "wizard_chain",
+            "name": "Chain",
+            "domain": "wizard",
+            "type": "modifier",
+            "energy": 3,
+            "tags": [
+                "chain"
+            ],
+            "modifier": {
+                "type": "extra_chain",
+                "value": 2
+            }
+        },
+        {
+            "id": "wizard_echo",
+            "name": "Echo",
+            "domain": "wizard",
+            "type": "modifier",
+            "energy": 4,
+            "tags": [
+                "repeat"
+            ],
+            "modifier": {
+                "type": "repeat",
+                "times": 1
+            }
+        },
+        {
+            "id": "wizard_amplify",
+            "name": "Amplify",
+            "domain": "wizard",
+            "type": "modifier",
+            "energy": 2,
+            "tags": [
+                "scaling"
+            ],
+            "modifier": {
+                "type": "scale_per_modifier",
+                "value": 0.2
+            }
+        },
+        {
+            "id": "wizard_piercing",
+            "name": "Piercing",
+            "domain": "wizard",
+            "type": "modifier",
+            "energy": 3,
+            "tags": [
+                "projectile"
+            ],
+            "modifier": {
+                "type": "pierce",
+                "value": 2
+            }
+        },
+        {
+            "id": "wizard_unstable",
+            "name": "Unstable",
+            "domain": "wizard",
+            "type": "modifier",
+            "energy": 1,
+            "tags": [
+                "chaos"
+            ],
+            "modifier": {
+                "type": "random_multiplier",
+                "min": 0.5,
+                "max": 2.0
+            }
+        }
+    ]
+}
