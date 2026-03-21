@@ -3,7 +3,9 @@ import { useEffect, useState } from 'react';
 import {
     advanceBattleSession,
     createBattleSession,
-    getNextReserveReadyInMs,
+    ensurePayloadVisible,
+    getCurrentElixirPhase,
+    getVisibleHandCardIds,
     MAX_BATTLE_ENERGY,
     MAX_VISIBLE_HAND_SIZE,
     playBattleCards,
@@ -44,6 +46,14 @@ const formatCooldown = (milliseconds: number | null) => {
     }
 
     return `${(milliseconds / 1000).toFixed(1)}s`;
+};
+
+const formatBattleTime = (elapsedMs: number) => {
+    const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+
+    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 };
 
 const formatCardDetails = (card: CombatCard) => {
@@ -160,6 +170,47 @@ function BattleHandCard({ card, isPlayable, isAssigned, onDragStart }: BattleHan
                 </div>
             ) : null}
         </button>
+    );
+}
+
+type NextCardPreviewProps = {
+    card: CombatCard | null;
+};
+
+function NextCardPreview({ card }: NextCardPreviewProps)
+{
+    if (card === null) {
+        return (
+            <div className="flex min-h-[180px] items-center justify-center border-[3px] border-dashed border-black px-4 text-center text-lg font-semibold">
+                No next card available
+            </div>
+        );
+    }
+
+    return (
+        <div className="flex min-h-[180px] flex-col gap-3 border-[3px] border-black bg-white p-4 text-left">
+            <div className="flex items-start justify-between gap-3">
+                <div>
+                    <div className="text-xl font-semibold">{card.name}</div>
+                    <div className="text-xs font-semibold uppercase tracking-[0.2em]">
+                        {formatDomainName(card.domain)} · {formatTypeName(card.type)}
+                    </div>
+                </div>
+                <div className="border-2 border-current px-2 py-1 text-sm font-semibold">
+                    {card.energy} EN
+                </div>
+            </div>
+
+            <div className="text-sm leading-6">{formatCardDetails(card)}</div>
+
+            <div className="mt-auto flex flex-wrap gap-2">
+                {card.tags.map((tag) => (
+                    <span key={tag} className="border-2 border-current px-2 py-1 text-xs font-semibold uppercase">
+                        {tag}
+                    </span>
+                ))}
+            </div>
+        </div>
     );
 }
 
@@ -365,8 +416,12 @@ function SetupScreen({
 
 type BattleScreenProps = {
     battleSession: BattleSession;
-    handCards: CombatCard[];
-    nextReadyInMs: number | null;
+    payloadHandCard: CombatCard | null;
+    supportHandCards: CombatCard[];
+    nextCard: CombatCard | null;
+    nextRefillInMs: number | null;
+    battleTimerLabel: string;
+    elixirPhaseLabel: string;
     battleSlots: BattleSlots;
     queuedEnergyCost: number;
     canExecuteAttack: boolean;
@@ -379,8 +434,12 @@ type BattleScreenProps = {
 
 function BattleScreen({
     battleSession,
-    handCards,
-    nextReadyInMs,
+    payloadHandCard,
+    supportHandCards,
+    nextCard,
+    nextRefillInMs,
+    battleTimerLabel,
+    elixirPhaseLabel,
     battleSlots,
     queuedEnergyCost,
     canExecuteAttack,
@@ -391,8 +450,8 @@ function BattleScreen({
     onExecuteAttack
 }: BattleScreenProps)
 {
-    const visibleSlots = Array.from({ length: MAX_VISIBLE_HAND_SIZE }, (_, index) => handCards[index] ?? null);
     const assignedCardIds = Object.values(battleSlots).filter((cardId): cardId is string => cardId !== null);
+    const supportSlots = Array.from({ length: MAX_VISIBLE_HAND_SIZE - 1 }, (_, index) => supportHandCards[index] ?? null);
 
     const getSlotCard = (slotId: BattleSlotId) => {
         const cardId = battleSlots[slotId];
@@ -404,18 +463,22 @@ function BattleScreen({
         <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-[minmax(0,1.75fr)_340px]">
             <div className="flex min-h-0 flex-col gap-4">
                 <section className="border-[3px] border-black p-3 sm:p-4">
-                    <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
                         <div className="border-[3px] border-black px-3 py-3">
                             <div className="text-xs font-semibold uppercase tracking-[0.2em]">Energy</div>
                             <div className="text-3xl font-semibold">{formatEnergy(battleSession.energy)} / {MAX_BATTLE_ENERGY}</div>
                         </div>
                         <div className="border-[3px] border-black px-3 py-3">
-                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">Visible Hand</div>
-                            <div className="text-3xl font-semibold">{battleSession.handCardIds.length} / {MAX_VISIBLE_HAND_SIZE}</div>
+                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">Battle Time</div>
+                            <div className="text-3xl font-semibold">{battleTimerLabel}</div>
                         </div>
                         <div className="border-[3px] border-black px-3 py-3">
-                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">Next Card</div>
-                            <div className="text-3xl font-semibold">{formatCooldown(nextReadyInMs)}</div>
+                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">Elixir Phase</div>
+                            <div className="text-2xl font-semibold">{elixirPhaseLabel}</div>
+                        </div>
+                        <div className="border-[3px] border-black px-3 py-3">
+                            <div className="text-xs font-semibold uppercase tracking-[0.2em]">Visible Hand</div>
+                            <div className="text-3xl font-semibold">{getVisibleHandCardIds(battleSession).length} / {MAX_VISIBLE_HAND_SIZE}</div>
                         </div>
                         <div className="border-[3px] border-black px-3 py-3">
                             <div className="text-xs font-semibold uppercase tracking-[0.2em]">Queued Cost</div>
@@ -428,36 +491,57 @@ function BattleScreen({
                     <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
                         <div>
                             <div className="text-sm font-semibold uppercase tracking-[0.2em]">Battle Hand</div>
-                            <div className="text-2xl font-semibold">Play cards from your 4-card cycle</div>
+                            <div className="text-2xl font-semibold">Play cards from your payload-safe cycle</div>
                         </div>
                         <div className="text-sm font-semibold uppercase">
-                            {battleSession.handCardIds.length < MAX_VISIBLE_HAND_SIZE && nextReadyInMs !== null
-                                ? `Next hidden card in ${formatCooldown(nextReadyInMs)}`
+                            {battleSession.pendingRefillCount > 0 && nextRefillInMs !== null
+                                ? `Next refill in ${formatCooldown(nextRefillInMs)}`
                                 : 'Drag visible cards into the queue'}
                         </div>
                     </div>
 
                     <div className="grid min-h-0 flex-1 gap-3 overflow-y-auto pr-1 lg:grid-cols-2">
-                        {visibleSlots.map((card, index) => {
+                        <div className="flex min-h-[220px] flex-col border-[3px] border-black p-3">
+                            <div className="mb-3 text-xs font-semibold uppercase tracking-[0.2em]">Payload Hand Slot</div>
+                            {payloadHandCard === null ? (
+                                <div className="flex flex-1 items-center justify-center border-[3px] border-dashed border-black px-4 text-center text-lg font-semibold">
+                                    No payload card available
+                                </div>
+                            ) : (
+                                <BattleHandCard
+                                    card={payloadHandCard}
+                                    isPlayable={battleSession.energy >= payloadHandCard.energy}
+                                    isAssigned={assignedCardIds.includes(payloadHandCard.id)}
+                                    onDragStart={onHandCardDragStart}
+                                />
+                            )}
+                        </div>
+
+                        {supportSlots.map((card, index) => {
                             if (card === null) {
                                 return (
                                     <div
-                                        key={`empty-slot-${index}`}
-                                        className="flex min-h-[220px] items-center justify-center border-[3px] border-dashed border-black px-4 text-center text-lg font-semibold"
+                                        key={`support-slot-${index}`}
+                                        className="flex min-h-[220px] flex-col border-[3px] border-black p-3"
                                     >
-                                        {nextReadyInMs !== null ? `Waiting ${formatCooldown(nextReadyInMs)}` : 'Hand slot ready'}
+                                        <div className="mb-3 text-xs font-semibold uppercase tracking-[0.2em]">Support Slot {index + 1}</div>
+                                        <div className="flex flex-1 items-center justify-center border-[3px] border-dashed border-black px-4 text-center text-lg font-semibold">
+                                            {nextRefillInMs !== null ? `Waiting ${formatCooldown(nextRefillInMs)}` : 'Hand slot ready'}
+                                        </div>
                                     </div>
                                 );
                             }
 
                             return (
-                                <BattleHandCard
-                                    key={card.id}
-                                    card={card}
-                                    isPlayable={battleSession.energy >= card.energy}
-                                    isAssigned={assignedCardIds.includes(card.id)}
-                                    onDragStart={onHandCardDragStart}
-                                />
+                                <div key={card.id} className="flex min-h-[220px] flex-col border-[3px] border-black p-3">
+                                    <div className="mb-3 text-xs font-semibold uppercase tracking-[0.2em]">Support Slot {index + 1}</div>
+                                    <BattleHandCard
+                                        card={card}
+                                        isPlayable={battleSession.energy >= card.energy}
+                                        isAssigned={assignedCardIds.includes(card.id)}
+                                        onDragStart={onHandCardDragStart}
+                                    />
+                                </div>
                             );
                         })}
                     </div>
@@ -518,14 +602,15 @@ function BattleScreen({
                 <section className="border-[3px] border-black p-3 sm:p-4">
                     <div className="mb-4 text-sm font-semibold uppercase tracking-[0.2em]">Cycle</div>
                     <div className="flex flex-col gap-3">
-                        <div className="border-[3px] border-black px-3 py-3 font-semibold">
-                            Hidden reserve: {battleSession.reserveCardIds.length}
+                        <div>
+                            <div className="mb-2 text-xs font-semibold uppercase tracking-[0.2em]">Next Card</div>
+                            <NextCardPreview card={nextCard} />
                         </div>
                         <div className="border-[3px] border-black px-3 py-3 font-semibold">
-                            Cooling cards: {battleSession.cooldownEntries.length}
+                            Pending refills: {battleSession.pendingRefillCount}
                         </div>
                         <div className="border-[3px] border-black px-3 py-3 font-semibold">
-                            Next hidden card: {formatCooldown(nextReadyInMs)}
+                            Next refill: {formatCooldown(nextRefillInMs)}
                         </div>
                     </div>
                 </section>
@@ -576,12 +661,21 @@ function App()
     const hasPayload = payloadCount > 0;
     const hasModifier = modifierCount > 0;
     const canStartBattle = selectedDomain !== null && isDeckFull && hasPayload && hasModifier;
-    const battleHandCards = battleSession?.handCardIds.flatMap((cardId) => {
+    const payloadHandCard = battleSession?.payloadHandCardId
+        ? combatCardMap.get(battleSession.payloadHandCardId) ?? null
+        : null;
+    const supportHandCards = battleSession?.supportHandCardIds.flatMap((cardId) => {
         const card = combatCardMap.get(cardId);
 
         return card ? [card] : [];
     }) ?? [];
-    const nextReadyInMs = battleSession === null ? null : getNextReserveReadyInMs(battleSession, Date.now());
+    const nextCard = battleSession?.nextCardId ? combatCardMap.get(battleSession.nextCardId) ?? null : null;
+    const now = Date.now();
+    const nextRefillInMs = battleSession?.nextRefillAt === null || battleSession === null
+        ? null
+        : Math.max(0, battleSession.nextRefillAt - now);
+    const currentElixirPhase = battleSession === null ? null : getCurrentElixirPhase(battleSession, now);
+    const battleTimerLabel = battleSession === null ? '00:00' : formatBattleTime(now - battleSession.battleStartedAt);
     const isBattleActive = battleSession !== null;
     const queuedCardIds = Object.values(battleSlots).filter((cardId): cardId is string => cardId !== null);
     const queuedCards = queuedCardIds.flatMap((cardId) => {
@@ -606,7 +700,7 @@ function App()
                     return currentSession;
                 }
 
-                return advanceBattleSession(currentSession, Date.now(), combatCardMap);
+                return ensurePayloadVisible(advanceBattleSession(currentSession, Date.now(), combatCardMap), combatCardMap);
             });
         }, BATTLE_TICK_MS);
 
@@ -627,7 +721,7 @@ function App()
             for (const slotId of BATTLE_SLOT_IDS) {
                 const cardId = currentSlots[slotId];
 
-                if (cardId !== null && !battleSession.handCardIds.includes(cardId)) {
+                if (cardId !== null && !getVisibleHandCardIds(battleSession).includes(cardId)) {
                     nextSlots[slotId] = null;
                     hasChanged = true;
                 }
@@ -698,7 +792,7 @@ function App()
         const cardId = event.dataTransfer.getData('text/plain');
         const card = combatCardMap.get(cardId);
 
-        if (!card || !battleSession.handCardIds.includes(cardId)) {
+        if (!card || !getVisibleHandCardIds(battleSession).includes(cardId)) {
             return;
         }
 
@@ -771,8 +865,12 @@ function App()
                 ) : (
                     <BattleScreen
                         battleSession={battleSession}
-                        handCards={battleHandCards}
-                        nextReadyInMs={nextReadyInMs}
+                        payloadHandCard={payloadHandCard}
+                        supportHandCards={supportHandCards}
+                        nextCard={nextCard}
+                        nextRefillInMs={nextRefillInMs}
+                        battleTimerLabel={battleTimerLabel}
+                        elixirPhaseLabel={currentElixirPhase?.label ?? 'Single Elixir'}
                         battleSlots={battleSlots}
                         queuedEnergyCost={queuedEnergyCost}
                         canExecuteAttack={canExecuteAttack}

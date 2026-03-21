@@ -4,20 +4,30 @@ export const MAX_VISIBLE_HAND_SIZE = 4;
 export const MAX_BATTLE_ENERGY = 10;
 export const STARTING_BATTLE_ENERGY = 5;
 
-const ENERGY_REGEN_PER_MS = 1 / 2000;
 const MAX_BATTLE_LOG_ITEMS = 5;
+const SINGLE_ELIXIR_PER_MS = 1 / 2800;
+const DOUBLE_ELIXIR_PER_MS = 1 / 1400;
+const TRIPLE_ELIXIR_PER_MS = 1 / 900;
 
-export type BattleCooldownEntry = {
-    cardId: string;
-    readyAt: number;
+export type ElixirPhaseKey = 'single' | 'double' | 'double-overtime' | 'triple';
+
+export type ElixirPhase = {
+    key: ElixirPhaseKey;
+    label: string;
+    energyPerMs: number;
+    refillDelayMs: number;
 };
 
 export type BattleSession = {
-    deckCardIds: string[];
-    handCardIds: string[];
-    reserveCardIds: string[];
-    cooldownEntries: BattleCooldownEntry[];
+    deckOrderCardIds: string[];
+    payloadHandCardId: string | null;
+    supportHandCardIds: string[];
+    nextCardId: string | null;
+    cycleQueueCardIds: string[];
+    pendingRefillCount: number;
+    nextRefillAt: number | null;
     energy: number;
+    battleStartedAt: number;
     lastUpdatedAt: number;
     battleLog: string[];
 };
@@ -34,246 +44,237 @@ const getCard = (cardId: string, cardMap: CardLookup) => {
     return card;
 };
 
-const getDeckOrderIndex = (cardId: string, deckCardIds: string[]) => {
-    const index = deckCardIds.indexOf(cardId);
-
-    return index === -1 ? Number.MAX_SAFE_INTEGER : index;
+const isPayloadCard = (cardId: string, cardMap: CardLookup) => {
+    return getCard(cardId, cardMap).type === 'payload';
 };
 
-const removeCardId = (cardIds: string[], cardId: string) => {
-    return cardIds.filter((currentCardId) => currentCardId !== cardId);
-};
+const createShuffledDeckOrder = (deckCardIds: string[]) => {
+    const uniqueDeckCardIds = deckCardIds.filter((cardId, index) => deckCardIds.indexOf(cardId) === index);
+    const shuffledCardIds = [...uniqueDeckCardIds];
 
-const countTypes = (cardIds: string[], cardMap: CardLookup) => {
-    return cardIds.reduce(
-        (counts, cardId) => {
-            const card = getCard(cardId, cardMap);
+    for (let index = shuffledCardIds.length - 1; index > 0; index -= 1) {
+        const swapIndex = Math.floor(Math.random() * (index + 1));
+        const currentCardId = shuffledCardIds[index];
 
-            counts[card.type] += 1;
-
-            return counts;
-        },
-        { payload: 0, modifier: 0 }
-    );
-};
-
-const hasType = (cardIds: string[], type: CombatCard['type'], cardMap: CardLookup) => {
-    return cardIds.some((cardId) => getCard(cardId, cardMap).type === type);
-};
-
-const sortByDeckOrder = (cardIds: string[], deckCardIds: string[]) => {
-    return [...cardIds].sort((leftCardId, rightCardId) => {
-        return getDeckOrderIndex(leftCardId, deckCardIds) - getDeckOrderIndex(rightCardId, deckCardIds);
-    });
-};
-
-const getRecycleCooldownMs = (card: CombatCard) => {
-    return 2500 + (card.energy * 350);
-};
-
-const getCandidateScore = (
-    candidateId: string,
-    handCardIds: string[],
-    reserveCardIds: string[],
-    energy: number,
-    cardMap: CardLookup
-) => {
-    const candidateCard = getCard(candidateId, cardMap);
-    const handCounts = countTypes(handCardIds, cardMap);
-    const reserveCounts = countTypes(reserveCardIds, cardMap);
-
-    let score = 0;
-
-    if (handCounts.payload === 0 && reserveCounts.payload > 0 && candidateCard.type === 'payload') {
-        score += 1000;
+        shuffledCardIds[index] = shuffledCardIds[swapIndex];
+        shuffledCardIds[swapIndex] = currentCardId;
     }
 
-    if (handCounts.modifier === 0 && reserveCounts.modifier > 0 && candidateCard.type === 'modifier') {
-        score += 1000;
-    }
-
-    if (handCounts.payload > handCounts.modifier && candidateCard.type === 'modifier') {
-        score += 120;
-    }
-
-    if (handCounts.modifier > handCounts.payload && candidateCard.type === 'payload') {
-        score += 120;
-    }
-
-    if (candidateCard.energy <= energy) {
-        score += 80;
-    } else {
-        score -= (candidateCard.energy - energy) * 25;
-    }
-
-    score += Math.max(0, 50 - (candidateCard.energy * 10));
-
-    return score;
+    return shuffledCardIds;
 };
 
-const selectBestCardId = (
-    candidateIds: string[],
-    handCardIds: string[],
-    reserveCardIds: string[],
-    energy: number,
-    deckCardIds: string[],
-    cardMap: CardLookup
-) => {
-    if (candidateIds.length === 0) {
-        return null;
-    }
-
-    return [...candidateIds].sort((leftCardId, rightCardId) => {
-        const scoreDifference = getCandidateScore(rightCardId, handCardIds, reserveCardIds, energy, cardMap)
-            - getCandidateScore(leftCardId, handCardIds, reserveCardIds, energy, cardMap);
-
-        if (scoreDifference !== 0) {
-            return scoreDifference;
-        }
-
-        const energyDifference = getCard(leftCardId, cardMap).energy - getCard(rightCardId, cardMap).energy;
-
-        if (energyDifference !== 0) {
-            return energyDifference;
-        }
-
-        return getDeckOrderIndex(leftCardId, deckCardIds) - getDeckOrderIndex(rightCardId, deckCardIds);
-    })[0];
+const getElapsedBattleMs = (session: BattleSession, now: number) => {
+    return Math.max(0, now - session.battleStartedAt);
 };
 
-const refillHand = (session: BattleSession, cardMap: CardLookup) => {
+const getPhaseForElapsedMs = (elapsedBattleMs: number): ElixirPhase => {
+    if (elapsedBattleMs < 120000) {
+        return {
+            key: 'single',
+            label: 'Single Elixir',
+            energyPerMs: SINGLE_ELIXIR_PER_MS,
+            refillDelayMs: 2000
+        };
+    }
+
+    if (elapsedBattleMs < 180000) {
+        return {
+            key: 'double',
+            label: 'Double Elixir',
+            energyPerMs: DOUBLE_ELIXIR_PER_MS,
+            refillDelayMs: 1000
+        };
+    }
+
+    if (elapsedBattleMs < 240000) {
+        return {
+            key: 'double-overtime',
+            label: 'Double Overtime',
+            energyPerMs: DOUBLE_ELIXIR_PER_MS,
+            refillDelayMs: 1000
+        };
+    }
+
+    return {
+        key: 'triple',
+        label: 'Triple Elixir',
+        energyPerMs: TRIPLE_ELIXIR_PER_MS,
+        refillDelayMs: 500
+    };
+};
+
+const getNextPhaseBoundaryOffset = (elapsedBattleMs: number) => {
+    if (elapsedBattleMs < 120000) {
+        return 120000;
+    }
+
+    if (elapsedBattleMs < 180000) {
+        return 180000;
+    }
+
+    if (elapsedBattleMs < 240000) {
+        return 240000;
+    }
+
+    return null;
+};
+
+const getGeneratedEnergy = (battleStartedAt: number, startTime: number, endTime: number) => {
+    let generatedEnergy = 0;
+    let currentTime = startTime;
+
+    while (currentTime < endTime) {
+        const elapsedBattleMs = Math.max(0, currentTime - battleStartedAt);
+        const phase = getPhaseForElapsedMs(elapsedBattleMs);
+        const nextBoundaryOffset = getNextPhaseBoundaryOffset(elapsedBattleMs);
+        const nextBoundaryTime = nextBoundaryOffset === null
+            ? endTime
+            : Math.min(endTime, battleStartedAt + nextBoundaryOffset);
+
+        generatedEnergy += (nextBoundaryTime - currentTime) * phase.energyPerMs;
+        currentTime = nextBoundaryTime;
+    }
+
+    return generatedEnergy;
+};
+
+const drawVisibleNextCard = (session: BattleSession): BattleSession => {
+    if (session.nextCardId === null) {
+        return session;
+    }
+
+    const nextQueueCardIds = [...session.cycleQueueCardIds];
+    const promotedNextCardId = nextQueueCardIds.shift() ?? null;
+
+    return {
+        ...session,
+        supportHandCardIds: [...session.supportHandCardIds, session.nextCardId],
+        nextCardId: promotedNextCardId,
+        cycleQueueCardIds: nextQueueCardIds
+    };
+};
+
+const pullPayloadIntoDedicatedSlot = (session: BattleSession, cardMap: CardLookup): BattleSession => {
+    if (session.payloadHandCardId !== null) {
+        return session;
+    }
+
+    if (session.nextCardId !== null && isPayloadCard(session.nextCardId, cardMap)) {
+        const nextQueueCardIds = [...session.cycleQueueCardIds];
+
+        return {
+            ...session,
+            payloadHandCardId: session.nextCardId,
+            nextCardId: nextQueueCardIds.shift() ?? null,
+            cycleQueueCardIds: nextQueueCardIds
+        };
+    }
+
+    const payloadQueueIndex = session.cycleQueueCardIds.findIndex((cardId) => isPayloadCard(cardId, cardMap));
+
+    if (payloadQueueIndex === -1) {
+        return session;
+    }
+
+    const nextQueueCardIds = [...session.cycleQueueCardIds];
+    const [payloadCardId] = nextQueueCardIds.splice(payloadQueueIndex, 1);
+
+    return {
+        ...session,
+        payloadHandCardId: payloadCardId ?? null,
+        cycleQueueCardIds: nextQueueCardIds
+    };
+};
+
+const fillSupportHand = (session: BattleSession): BattleSession => {
     let updatedSession = { ...session };
 
-    while (updatedSession.handCardIds.length < MAX_VISIBLE_HAND_SIZE && updatedSession.reserveCardIds.length > 0) {
-        const nextCardId = selectBestCardId(
-            updatedSession.reserveCardIds,
-            updatedSession.handCardIds,
-            updatedSession.reserveCardIds,
-            updatedSession.energy,
-            updatedSession.deckCardIds,
-            cardMap
-        );
-
-        if (nextCardId === null) {
-            break;
-        }
-
-        updatedSession = {
-            ...updatedSession,
-            handCardIds: [...updatedSession.handCardIds, nextCardId],
-            reserveCardIds: removeCardId(updatedSession.reserveCardIds, nextCardId)
-        };
+    while (updatedSession.supportHandCardIds.length < MAX_VISIBLE_HAND_SIZE - 1 && updatedSession.nextCardId !== null) {
+        updatedSession = drawVisibleNextCard(updatedSession);
     }
 
     return updatedSession;
 };
 
-export const createBattleSession = (deckCardIds: string[], now: number, cardMap: CardLookup): BattleSession => {
-    const uniqueDeckCardIds = deckCardIds.filter((cardId, index) => deckCardIds.indexOf(cardId) === index);
+export const ensurePayloadVisible = (session: BattleSession, cardMap: CardLookup): BattleSession => {
+    return fillSupportHand(pullPayloadIntoDedicatedSlot(session, cardMap));
+};
 
-    let openingHandCardIds: string[] = [];
-    let remainingCardIds = [...uniqueDeckCardIds];
+export const getVisibleHandCardIds = (session: BattleSession) => {
+    return [
+        session.payloadHandCardId,
+        ...session.supportHandCardIds
+    ].filter((cardId): cardId is string => cardId !== null);
+};
 
-    if (hasType(remainingCardIds, 'payload', cardMap) && hasType(remainingCardIds, 'modifier', cardMap)) {
-        const openingPayloadId = selectBestCardId(
-            remainingCardIds.filter((cardId) => getCard(cardId, cardMap).type === 'payload'),
-            openingHandCardIds,
-            remainingCardIds,
-            STARTING_BATTLE_ENERGY,
-            uniqueDeckCardIds,
-            cardMap
-        );
-
-        if (openingPayloadId !== null) {
-            openingHandCardIds = [...openingHandCardIds, openingPayloadId];
-            remainingCardIds = removeCardId(remainingCardIds, openingPayloadId);
-        }
-
-        const openingModifierId = selectBestCardId(
-            remainingCardIds.filter((cardId) => getCard(cardId, cardMap).type === 'modifier'),
-            openingHandCardIds,
-            remainingCardIds,
-            STARTING_BATTLE_ENERGY,
-            uniqueDeckCardIds,
-            cardMap
-        );
-
-        if (openingModifierId !== null) {
-            openingHandCardIds = [...openingHandCardIds, openingModifierId];
-            remainingCardIds = removeCardId(remainingCardIds, openingModifierId);
-        }
+const scheduleNextRefill = (session: BattleSession, refillFromTime: number) => {
+    if (session.pendingRefillCount <= 0) {
+        return {
+            ...session,
+            pendingRefillCount: 0,
+            nextRefillAt: null
+        };
     }
 
+    return {
+        ...session,
+        nextRefillAt: refillFromTime + getPhaseForElapsedMs(Math.max(0, refillFromTime - session.battleStartedAt)).refillDelayMs
+    };
+};
+
+export const getCurrentElixirPhase = (session: BattleSession, now: number) => {
+    return getPhaseForElapsedMs(getElapsedBattleMs(session, now));
+};
+
+export const getRefillDelayMs = (session: BattleSession, now: number) => {
+    return getCurrentElixirPhase(session, now).refillDelayMs;
+};
+
+export const createBattleSession = (deckCardIds: string[], now: number, _cardMap: CardLookup): BattleSession => {
+    const deckOrderCardIds = createShuffledDeckOrder(deckCardIds);
     const baseSession: BattleSession = {
-        deckCardIds: uniqueDeckCardIds,
-        handCardIds: openingHandCardIds,
-        reserveCardIds: remainingCardIds,
-        cooldownEntries: [],
+        deckOrderCardIds,
+        payloadHandCardId: null,
+        supportHandCardIds: [],
+        nextCardId: deckOrderCardIds[0] ?? null,
+        cycleQueueCardIds: deckOrderCardIds.slice(1),
+        pendingRefillCount: 0,
+        nextRefillAt: null,
         energy: STARTING_BATTLE_ENERGY,
+        battleStartedAt: now,
         lastUpdatedAt: now,
         battleLog: ['Battle started.']
     };
 
-    return refillHand(baseSession, cardMap);
+    return ensurePayloadVisible(baseSession, _cardMap);
 };
 
 export const advanceBattleSession = (session: BattleSession, now: number, cardMap: CardLookup): BattleSession => {
     const safeNow = Math.max(now, session.lastUpdatedAt);
-    const elapsedMs = safeNow - session.lastUpdatedAt;
 
     let updatedSession: BattleSession = {
         ...session,
-        energy: Math.min(MAX_BATTLE_ENERGY, session.energy + (elapsedMs * ENERGY_REGEN_PER_MS)),
+        energy: Math.min(
+            MAX_BATTLE_ENERGY,
+            session.energy + getGeneratedEnergy(session.battleStartedAt, session.lastUpdatedAt, safeNow)
+        ),
         lastUpdatedAt: safeNow
     };
 
-    const readyEntries = updatedSession.cooldownEntries.filter((entry) => entry.readyAt <= safeNow);
+    while (updatedSession.pendingRefillCount > 0 && updatedSession.nextRefillAt !== null && updatedSession.nextRefillAt <= safeNow) {
+        const refillAt = updatedSession.nextRefillAt;
+        const refilledSession = fillSupportHand(updatedSession);
 
-    if (readyEntries.length > 0) {
         updatedSession = {
-            ...updatedSession,
-            reserveCardIds: sortByDeckOrder(
-                [...updatedSession.reserveCardIds, ...readyEntries.map((entry) => entry.cardId)],
-                updatedSession.deckCardIds
-            ),
-            cooldownEntries: updatedSession.cooldownEntries.filter((entry) => entry.readyAt > safeNow)
+            ...refilledSession,
+            pendingRefillCount: Math.max(0, refilledSession.pendingRefillCount - 1),
+            nextRefillAt: null
         };
+
+        updatedSession = scheduleNextRefill(updatedSession, refillAt);
     }
 
-    return refillHand(updatedSession, cardMap);
-};
-
-export const playBattleCard = (
-    session: BattleSession,
-    cardId: string,
-    now: number,
-    cardMap: CardLookup
-): BattleSession => {
-    const advancedSession = advanceBattleSession(session, now, cardMap);
-
-    if (!advancedSession.handCardIds.includes(cardId)) {
-        return advancedSession;
-    }
-
-    const card = getCard(cardId, cardMap);
-
-    if (advancedSession.energy < card.energy) {
-        return advancedSession;
-    }
-
-    const updatedSession: BattleSession = {
-        ...advancedSession,
-        handCardIds: removeCardId(advancedSession.handCardIds, cardId),
-        cooldownEntries: [...advancedSession.cooldownEntries, {
-            cardId,
-            readyAt: now + getRecycleCooldownMs(card)
-        }].sort((leftEntry, rightEntry) => leftEntry.readyAt - rightEntry.readyAt),
-        energy: Math.max(0, advancedSession.energy - card.energy),
-        lastUpdatedAt: now,
-        battleLog: [`Played ${card.name} for ${card.energy} energy.`, ...advancedSession.battleLog].slice(0, MAX_BATTLE_LOG_ITEMS)
-    };
-
-    return refillHand(updatedSession, cardMap);
+    return ensurePayloadVisible(updatedSession, cardMap);
 };
 
 export const playBattleCards = (
@@ -283,14 +284,15 @@ export const playBattleCards = (
     cardMap: CardLookup
 ): BattleSession => {
     const advancedSession = advanceBattleSession(session, now, cardMap);
-    const uniqueCardIds = cardIds.filter((cardId, index) => cardIds.indexOf(cardId) === index);
-    const playableCardIds = uniqueCardIds.filter((cardId) => advancedSession.handCardIds.includes(cardId));
+    const orderedPlayableCardIds = cardIds.filter((cardId, index) => {
+        return cardIds.indexOf(cardId) === index && getVisibleHandCardIds(advancedSession).includes(cardId);
+    });
 
-    if (playableCardIds.length === 0) {
+    if (orderedPlayableCardIds.length === 0) {
         return advancedSession;
     }
 
-    const totalEnergyCost = playableCardIds.reduce((sum, cardId) => {
+    const totalEnergyCost = orderedPlayableCardIds.reduce((sum, cardId) => {
         return sum + getCard(cardId, cardMap).energy;
     }, 0);
 
@@ -298,35 +300,33 @@ export const playBattleCards = (
         return advancedSession;
     }
 
-    const updatedSession: BattleSession = {
+    let updatedSession: BattleSession = {
         ...advancedSession,
-        handCardIds: advancedSession.handCardIds.filter((cardId) => !playableCardIds.includes(cardId)),
-        cooldownEntries: [
-            ...advancedSession.cooldownEntries,
-            ...playableCardIds.map((cardId) => {
-                const card = getCard(cardId, cardMap);
-
-                return {
-                    cardId,
-                    readyAt: now + getRecycleCooldownMs(card)
-                };
-            })
-        ].sort((leftEntry, rightEntry) => leftEntry.readyAt - rightEntry.readyAt),
+        payloadHandCardId: orderedPlayableCardIds.includes(advancedSession.payloadHandCardId ?? '')
+            ? null
+            : advancedSession.payloadHandCardId,
+        supportHandCardIds: advancedSession.supportHandCardIds.filter((cardId) => !orderedPlayableCardIds.includes(cardId)),
+        cycleQueueCardIds: [...advancedSession.cycleQueueCardIds, ...orderedPlayableCardIds],
         energy: Math.max(0, advancedSession.energy - totalEnergyCost),
         lastUpdatedAt: now,
         battleLog: [
-            `Played ${playableCardIds.length} card${playableCardIds.length === 1 ? '' : 's'} for ${totalEnergyCost} energy.`,
+            `Played ${orderedPlayableCardIds.length} card${orderedPlayableCardIds.length === 1 ? '' : 's'} for ${totalEnergyCost} energy.`,
             ...advancedSession.battleLog
         ].slice(0, MAX_BATTLE_LOG_ITEMS)
     };
 
-    return refillHand(updatedSession, cardMap);
-};
+    updatedSession = ensurePayloadVisible(updatedSession, cardMap);
 
-export const getNextReserveReadyInMs = (session: BattleSession, now: number) => {
-    if (session.cooldownEntries.length === 0) {
-        return null;
+    const additionalPendingRefills = Math.max(0, orderedPlayableCardIds.length - 1);
+
+    updatedSession = {
+        ...updatedSession,
+        pendingRefillCount: updatedSession.pendingRefillCount + additionalPendingRefills
+    };
+
+    if (updatedSession.nextRefillAt === null && updatedSession.pendingRefillCount > 0) {
+        updatedSession = scheduleNextRefill(updatedSession, now);
     }
 
-    return Math.max(0, Math.min(...session.cooldownEntries.map((entry) => entry.readyAt - now)));
+    return updatedSession;
 };
