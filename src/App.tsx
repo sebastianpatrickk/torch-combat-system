@@ -13,6 +13,9 @@ import {
 } from './battle';
 import { applyDamageToEnemy, resolveStackDamage, type BattleEnemyState, type AppliedDamageResult, type ResolvedStackDamage } from './combat';
 import { classDomains, combatCardMap, combatCards, type CombatCard } from './cards';
+import { EventBus } from './game/EventBus';
+import type { BattlefieldSnapshot } from './game/battlefield';
+import { PhaserGame } from './PhaserGame';
 
 const MAX_DECK_SIZE = 8;
 const BATTLE_TICK_MS = 100;
@@ -164,6 +167,34 @@ const buildCombatLogEntries = (
     }
 
     return entries;
+};
+
+const buildBattlefieldSnapshot = (
+    battleEnemies: BattleEnemies,
+    battleTargetStacks: BattleTargetStacks,
+    selectedTargetId: TrainingDummyId,
+    allEnemiesDefeated: boolean
+): BattlefieldSnapshot => {
+    return {
+        allEnemiesDefeated,
+        dummies: TRAINING_DUMMIES.map((dummy) => ({
+            id: dummy.id,
+            label: dummy.label,
+            currentHp: battleEnemies[dummy.id].currentHp,
+            maxHp: battleEnemies[dummy.id].maxHp,
+            isDead: battleEnemies[dummy.id].isDead,
+            isSelected: selectedTargetId === dummy.id,
+            stackedCards: battleTargetStacks[dummy.id].flatMap((cardId) => {
+                const card = combatCardMap.get(cardId);
+
+                return card ? [{
+                    id: card.id,
+                    initials: getCardInitials(card.name),
+                    type: card.type
+                }] : [];
+            })
+        }))
+    };
 };
 
 const getCardInitials = (cardName: string) => {
@@ -845,17 +876,17 @@ type BattleScreenProps = {
     supportHandCards: CombatCard[];
     nextCard: CombatCard | null;
     nextRefillInMs: number | null;
+    recentBattleLog: string[];
     battleTimerLabel: string;
     elixirPhaseLabel: string;
     selectedTargetId: TrainingDummyId;
     battleTargetStacks: BattleTargetStacks;
     queuedEnergyCost: number;
     canExecuteAttack: boolean;
+    onPhaserSceneReady: (scene: Phaser.Scene) => void;
     onTargetSelect: (targetId: TrainingDummyId) => void;
     onHandCardClick: (cardId: string) => void;
     onHandCardDragStart: (event: DragEvent<HTMLButtonElement>, cardId: string) => void;
-    onDummyDragOver: (event: DragEvent<HTMLButtonElement>) => void;
-    onDummyDrop: (event: DragEvent<HTMLButtonElement>, targetId: TrainingDummyId) => void;
     onExecuteAttack: () => void;
 };
 
@@ -867,17 +898,17 @@ function BattleScreen({
     supportHandCards,
     nextCard,
     nextRefillInMs,
+    recentBattleLog,
     battleTimerLabel,
     elixirPhaseLabel,
     selectedTargetId,
     battleTargetStacks,
     queuedEnergyCost,
     canExecuteAttack,
+    onPhaserSceneReady,
     onTargetSelect,
     onHandCardClick,
     onHandCardDragStart,
-    onDummyDragOver,
-    onDummyDrop,
     onExecuteAttack
 }: BattleScreenProps)
 {
@@ -897,17 +928,15 @@ function BattleScreen({
     const handCards = [payloadHandCard, ...supportHandCards]
         .filter((card): card is CombatCard => card !== null)
         .slice(0, MAX_VISIBLE_HAND_SIZE);
-    const recentBattleLog = battleSession.battleLog.slice(0, 2);
 
     return (
-        <div className="h-full w-full overflow-hidden bg-[#7fd03e] text-black">
-            <section className="relative h-full w-full overflow-hidden bg-[#7fd03e]">
-                <div className="absolute inset-x-0 top-0 h-[18%] bg-[#92e34c]" />
-                <div className="absolute inset-x-0 bottom-0 h-[30%] bg-[#73c337]" />
+        <div className="relative h-full w-full overflow-hidden bg-[#7fd03e] text-black">
+            <PhaserGame currentActiveScene={onPhaserSceneReady} />
 
+            <div className="pointer-events-none absolute inset-0">
                 <button
                     type="button"
-                    className="absolute left-5 top-5 z-20 border-[4px] border-black bg-[#da2626] px-6 py-5 text-2xl font-black uppercase text-white shadow-[6px_6px_0_0_#000000]"
+                    className="pointer-events-auto absolute left-5 top-5 z-20 border-[4px] border-black bg-[#da2626] px-6 py-5 text-2xl font-black uppercase text-white shadow-[6px_6px_0_0_#000000]"
                 >
                     Flee
                 </button>
@@ -915,54 +944,10 @@ function BattleScreen({
                 <button
                     type="button"
                     aria-label="Battle menu"
-                    className="absolute right-5 top-5 z-20 flex h-16 w-16 items-center justify-center border-[4px] border-black bg-[#f6d46f] text-3xl font-black shadow-[4px_4px_0_0_#000000]"
+                    className="pointer-events-auto absolute right-5 top-5 z-20 flex h-16 w-16 items-center justify-center border-[4px] border-black bg-[#f6d46f] text-3xl font-black shadow-[4px_4px_0_0_#000000]"
                 >
                     +
                 </button>
-
-                <BattlefieldTree style={{ left: '1%', top: '-1%' }} scale={0.9} />
-                <BattlefieldTree style={{ left: '23%', top: '2%' }} scale={0.82} />
-                <BattlefieldTree style={{ left: '50%', top: '0%' }} scale={0.88} />
-                <BattlefieldTree style={{ left: '3%', bottom: '-9%' }} scale={1.2} />
-                <BattlefieldTree style={{ left: '18%', bottom: '-11%' }} scale={1.5} />
-                <BattlefieldTree style={{ left: '49%', bottom: '-12%' }} scale={1.45} />
-                <BattlefieldTree style={{ right: '1%', bottom: '-10%' }} scale={1.42} />
-                <BattlefieldRock style={{ left: '43%', top: '15%' }} scale={1.3} />
-                <BattlefieldRock style={{ left: '48%', top: '22%' }} scale={0.9} />
-                <BattlefieldFlower style={{ left: '19%', top: '46%' }} />
-                <BattlefieldFlower style={{ left: '54%', top: '76%' }} />
-                <BattlefieldFlower style={{ left: '72%', top: '30%' }} />
-                <div className="absolute left-[2%] top-[48%] h-10 w-10 border-[4px] border-[#70c735] bg-[#7cd13c]" />
-                <div className="absolute left-[1%] top-[59%] h-14 w-14 border-[4px] border-[#70c735] bg-[#7cd13c]" />
-
-                <BattlefieldUnit
-                    label="You"
-                    healthLabel="100/100"
-                    healthRatio={1}
-                    role="player"
-                    style={{ left: '32%', top: '53%' }}
-                />
-
-                {TRAINING_DUMMIES.map((dummy) => (
-                    <BattlefieldUnit
-                        key={dummy.id}
-                        label={dummy.label}
-                        healthLabel={`${battleEnemies[dummy.id].currentHp}/${battleEnemies[dummy.id].maxHp}`}
-                        healthRatio={battleEnemies[dummy.id].currentHp / battleEnemies[dummy.id].maxHp}
-                        role="dummy"
-                        style={dummy.style}
-                        stackedCards={battleTargetStacks[dummy.id].flatMap((cardId) => {
-                            const card = combatCardMap.get(cardId);
-
-                            return card ? [card] : [];
-                        })}
-                        isSelected={selectedTargetId === dummy.id}
-                        isDead={battleEnemies[dummy.id].isDead}
-                        onSelect={() => onTargetSelect(dummy.id)}
-                        onDragOverCard={onDummyDragOver}
-                        onDropCard={(event) => onDummyDrop(event, dummy.id)}
-                    />
-                ))}
 
                 {allEnemiesDefeated ? (
                     <div className="absolute left-1/2 top-[22%] z-30 -translate-x-1/2 border-[4px] border-black bg-[#fff8dd]/96 px-6 py-4 text-center shadow-[8px_8px_0_0_#000000]">
@@ -992,7 +977,7 @@ function BattleScreen({
                     </div>
                 </div>
 
-                <aside className="absolute bottom-5 right-5 z-30 flex w-[320px] max-w-[calc(100vw-40px)] flex-col gap-3">
+                <aside className="pointer-events-auto absolute bottom-5 right-5 z-30 flex w-[320px] max-w-[calc(100vw-40px)] flex-col gap-3">
                     <section className="border-[3px] border-black bg-[#efe5c4]/94 p-3 backdrop-blur-sm">
                         <div className="mb-3 flex items-center justify-between gap-3">
                             <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Target Stack</div>
@@ -1040,9 +1025,9 @@ function BattleScreen({
                     </section>
                 </aside>
 
-                <section className="absolute bottom-5 left-5 right-[337px] z-30">
+                <section className="pointer-events-none absolute bottom-5 left-5 right-[337px] z-30">
                     <div className="flex max-w-full items-end gap-3">
-                        <div className="w-fit max-w-full border-[3px] border-black bg-[#efe5c4]/94 p-3 backdrop-blur-sm">
+                        <div className="pointer-events-auto w-fit max-w-full border-[3px] border-black bg-[#efe5c4]/94 p-3 backdrop-blur-sm">
                             <div className="max-w-full overflow-x-auto overflow-y-visible pb-1">
                                 <div className="flex min-w-max gap-3">
                                     {handCards.map((card) => (
@@ -1059,7 +1044,7 @@ function BattleScreen({
                             </div>
                         </div>
 
-                        <div className="hidden w-[260px] shrink-0 border-[3px] border-black bg-[#efe5c4]/94 p-3 backdrop-blur-sm xl:block">
+                        <div className="pointer-events-auto hidden w-[260px] shrink-0 border-[3px] border-black bg-[#efe5c4]/94 p-3 backdrop-blur-sm xl:block">
                             <div className="mb-2 flex items-center justify-between gap-3">
                                 <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Next Card</div>
                                 <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">
@@ -1077,7 +1062,7 @@ function BattleScreen({
                         </div>
                     </div>
                 </section>
-            </section>
+            </div>
         </div>
     );
 }
@@ -1089,6 +1074,7 @@ function App()
     const [cardTypeFilter, setCardTypeFilter] = useState<CardTypeFilter>('all');
     const [battleSession, setBattleSession] = useState<BattleSession | null>(null);
     const [battleEnemies, setBattleEnemies] = useState<BattleEnemies>(createInitialBattleEnemies);
+    const [activePhaserScene, setActivePhaserScene] = useState<Phaser.Scene | null>(null);
     const [selectedTargetId, setSelectedTargetId] = useState<TrainingDummyId>(DEFAULT_TRAINING_DUMMY_ID);
     const [battleTargetStacks, setBattleTargetStacks] = useState<BattleTargetStacks>(createEmptyTargetStacks);
 
@@ -1136,6 +1122,12 @@ function App()
     const hasQueuedPayload = queuedCards.some((card) => card.type === 'payload');
     const attackTargetLabel = stackedTargetId ? getTrainingDummyLabel(stackedTargetId) : getTrainingDummyLabel(selectedTargetId);
     const allEnemiesDefeated = TRAINING_DUMMY_IDS.every((targetId) => battleEnemies[targetId].isDead);
+    const battlefieldSnapshot = buildBattlefieldSnapshot(
+        battleEnemies,
+        battleTargetStacks,
+        selectedTargetId,
+        allEnemiesDefeated
+    );
     const canExecuteAttack = battleSession !== null
         && !allEnemiesDefeated
         && hasQueuedPayload
@@ -1196,6 +1188,14 @@ function App()
             setSelectedTargetId(firstAliveTargetId);
         }
     }, [allEnemiesDefeated, battleEnemies, battleSession, selectedTargetId]);
+
+    useEffect(() => {
+        if (!isBattleActive || activePhaserScene === null) {
+            return;
+        }
+
+        EventBus.emit('battlefield-state-updated', battlefieldSnapshot);
+    }, [activePhaserScene, battlefieldSnapshot, isBattleActive]);
 
     const handleDomainSelect = (domain: string) => {
         setSelectedDomain(domain);
@@ -1352,6 +1352,33 @@ function App()
         setSelectedTargetId(targetId);
     };
 
+    useEffect(() => {
+        if (!isBattleActive) {
+            return;
+        }
+
+        const handleBattleTargetSelected = (targetId: string) => {
+            if (TRAINING_DUMMY_IDS.includes(targetId as TrainingDummyId)) {
+                handleTargetSelect(targetId as TrainingDummyId);
+            }
+        };
+        const handleBattleCardDropped = (payload: { cardId?: string; targetId?: string }) => {
+            if (!payload.cardId || !payload.targetId || !TRAINING_DUMMY_IDS.includes(payload.targetId as TrainingDummyId)) {
+                return;
+            }
+
+            assignCardToTargetStack(payload.cardId, payload.targetId as TrainingDummyId);
+        };
+
+        EventBus.on('battle-target-selected', handleBattleTargetSelected);
+        EventBus.on('battle-card-dropped-on-target', handleBattleCardDropped);
+
+        return () => {
+            EventBus.off('battle-target-selected', handleBattleTargetSelected);
+            EventBus.off('battle-card-dropped-on-target', handleBattleCardDropped);
+        };
+    }, [allEnemiesDefeated, battleEnemies, isBattleActive, selectedTargetId, battleSession]);
+
     return (
         <div id="app" className="h-screen w-screen overflow-hidden bg-[#7fd03e] text-black">
             {battleSession === null ? (
@@ -1384,17 +1411,17 @@ function App()
                     supportHandCards={supportHandCards}
                     nextCard={nextCard}
                     nextRefillInMs={nextRefillInMs}
+                    recentBattleLog={battleSession.battleLog.slice(0, 2)}
                     battleTimerLabel={battleTimerLabel}
                     elixirPhaseLabel={currentElixirPhase?.label ?? 'Single Elixir'}
                     selectedTargetId={selectedTargetId}
                     battleTargetStacks={battleTargetStacks}
                     queuedEnergyCost={queuedEnergyCost}
                     canExecuteAttack={canExecuteAttack}
+                    onPhaserSceneReady={setActivePhaserScene}
                     onTargetSelect={handleTargetSelect}
                     onHandCardClick={handleHandCardClick}
                     onHandCardDragStart={handleHandCardDragStart}
-                    onDummyDragOver={handleDummyDragOver}
-                    onDummyDrop={handleDummyDrop}
                     onExecuteAttack={handleExecuteAttack}
                 />
             )}
