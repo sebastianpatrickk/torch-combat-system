@@ -1,5 +1,5 @@
 import type { CSSProperties, DragEvent } from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
     advanceBattleSession,
     createBattleSession,
@@ -14,7 +14,7 @@ import {
 import { applyDamageToEnemy, resolveStackDamage, type BattleEnemyState, type AppliedDamageResult, type ResolvedStackDamage } from './combat';
 import { classDomains, combatCardMap, combatCards, type CombatCard } from './cards';
 import { EventBus } from './game/EventBus';
-import type { BattlefieldSnapshot } from './game/battlefield';
+import type { BattleAttackAnimationRequest, BattlefieldDummyId, BattlefieldPlayerId, BattlefieldSnapshot } from './game/battlefield';
 import { PhaserGame } from './PhaserGame';
 
 const MAX_DECK_SIZE = 8;
@@ -24,11 +24,69 @@ const TRAINING_DUMMY_IDS = ['dummy-1', 'dummy-2', 'dummy-3'] as const;
 const MAX_TARGET_PAYLOADS = 1;
 const MAX_TARGET_MODIFIERS = 2;
 const TRAINING_DUMMY_MAX_HP = 100;
+const PLAYER_MAX_HP = 100;
+const MAX_PLAYER_SHIELD = PLAYER_MAX_HP;
 
 type CardTypeFilter = (typeof cardTypeFilters)[number];
-type TrainingDummyId = (typeof TRAINING_DUMMY_IDS)[number];
+type TrainingDummyId = BattlefieldDummyId;
 type BattleTargetStacks = Record<TrainingDummyId, string[]>;
 type BattleEnemies = Record<TrainingDummyId, BattleEnemyState>;
+type BattlePlayerState = {
+    id: BattlefieldPlayerId;
+    label: string;
+    currentHp: number;
+    maxHp: number;
+    shield: number;
+    isDead: boolean;
+};
+type PotionId = 'healing-potion' | 'shield-potion';
+type PotionDefinition = {
+    id: PotionId;
+    name: string;
+    shortLabel: string;
+    description: string;
+    effectLabel: string;
+    kind: 'heal' | 'shield';
+    amount: number;
+};
+type BattlePotionInventory = Record<PotionId, number>;
+type PendingBattleAttack = {
+    attackId: string;
+    attackNow: number;
+    targetId: TrainingDummyId;
+    targetLabel: string;
+    queuedCardIds: string[];
+    resolvedDamage: ResolvedStackDamage;
+    appliedDamage: AppliedDamageResult;
+    combatLogEntries: string[];
+    impactApplied: boolean;
+};
+
+const POTION_DEFINITIONS: Record<PotionId, PotionDefinition> = {
+    'healing-potion': {
+        id: 'healing-potion',
+        name: 'Healing Potion',
+        shortLabel: 'HP',
+        description: 'Restore health to a friendly target.',
+        effectLabel: '+30 HP',
+        kind: 'heal',
+        amount: 30
+    },
+    'shield-potion': {
+        id: 'shield-potion',
+        name: 'Shield Potion',
+        shortLabel: 'SH',
+        description: 'Add a temporary shield buffer.',
+        effectLabel: '+25 Shield',
+        kind: 'shield',
+        amount: 25
+    }
+};
+
+const createInitialPotionInventory = (): BattlePotionInventory => ({
+    'healing-potion': 2,
+    'shield-potion': 1
+});
 
 const TRAINING_DUMMIES: ReadonlyArray<{
     id: TrainingDummyId;
@@ -77,6 +135,15 @@ const createInitialBattleEnemies = (): BattleEnemies => {
         return enemies;
     }, {} as BattleEnemies);
 };
+
+const createInitialBattlePlayer = (): BattlePlayerState => ({
+    id: 'player-1',
+    label: 'YOU',
+    currentHp: PLAYER_MAX_HP,
+    maxHp: PLAYER_MAX_HP,
+    shield: 0,
+    isDead: false
+});
 
 const formatDomainName = (domain: string) => {
     return domain.charAt(0).toUpperCase() + domain.slice(1);
@@ -170,6 +237,7 @@ const buildCombatLogEntries = (
 };
 
 const buildBattlefieldSnapshot = (
+    battlePlayer: BattlePlayerState,
     battleEnemies: BattleEnemies,
     battleTargetStacks: BattleTargetStacks,
     selectedTargetId: TrainingDummyId,
@@ -177,6 +245,15 @@ const buildBattlefieldSnapshot = (
 ): BattlefieldSnapshot => {
     return {
         allEnemiesDefeated,
+        player: {
+            id: battlePlayer.id,
+            label: battlePlayer.label,
+            currentHp: battlePlayer.currentHp,
+            maxHp: battlePlayer.maxHp,
+            shield: battlePlayer.shield,
+            isDead: battlePlayer.isDead,
+            canReceivePotions: !battlePlayer.isDead
+        },
         dummies: TRAINING_DUMMIES.map((dummy) => ({
             id: dummy.id,
             label: dummy.label,
@@ -208,6 +285,58 @@ const getCardInitials = (cardName: string) => {
     }
 
     return cardName.slice(0, 2).toUpperCase();
+};
+
+const applyPotionToPlayer = (player: BattlePlayerState, potionId: PotionId) => {
+    const potion = POTION_DEFINITIONS[potionId];
+
+    if (player.isDead) {
+        return {
+            player,
+            consumed: false,
+            logEntry: `${potion.name} fizzled.`
+        };
+    }
+
+    if (potion.kind === 'heal') {
+        const healedAmount = Math.max(0, Math.min(potion.amount, player.maxHp - player.currentHp));
+
+        if (healedAmount === 0) {
+            return {
+                player,
+                consumed: false,
+                logEntry: `${player.label} is already at full health.`
+            };
+        }
+
+        return {
+            player: {
+                ...player,
+                currentHp: Math.min(player.maxHp, player.currentHp + healedAmount)
+            },
+            consumed: true,
+            logEntry: `${player.label} restored ${healedAmount} HP with ${potion.name}.`
+        };
+    }
+
+    const shieldAdded = Math.max(0, Math.min(potion.amount, MAX_PLAYER_SHIELD - player.shield));
+
+    if (shieldAdded === 0) {
+        return {
+            player,
+            consumed: false,
+            logEntry: `${player.label}'s shield is already full.`
+        };
+    }
+
+    return {
+        player: {
+            ...player,
+            shield: Math.min(MAX_PLAYER_SHIELD, player.shield + shieldAdded)
+        },
+        consumed: true,
+        logEntry: `${player.label} gained ${shieldAdded} shield from ${potion.name}.`
+    };
 };
 
 const getCardToneClasses = (card: CombatCard) => {
@@ -440,230 +569,74 @@ function NextCardPreview({ card }: NextCardPreviewProps)
     );
 }
 
-type BattlefieldTreeProps = {
-    style: CSSProperties;
-    scale?: number;
+type PotionInventoryPanelProps = {
+    potionInventory: BattlePotionInventory;
+    onPotionDragStart: (event: DragEvent<HTMLButtonElement>, potionId: PotionId) => void;
 };
 
-function BattlefieldTree({ style, scale = 1 }: BattlefieldTreeProps)
+function PotionInventoryPanel({ potionInventory, onPotionDragStart }: PotionInventoryPanelProps)
 {
-    return (
-        <div className="absolute" style={style}>
-            <div
-                className="relative"
-                style={{
-                    width: 88 * scale,
-                    height: 110 * scale
-                }}
-            >
-                <div
-                    className="absolute bottom-0 left-1/2 -translate-x-1/2 border-[4px] border-black bg-[#8d5330]"
-                    style={{
-                        width: 20 * scale,
-                        height: 34 * scale
-                    }}
-                />
-                <div
-                    className="absolute left-1/2 top-1 -translate-x-1/2 rounded-full border-[4px] border-black bg-[#2c8b42]"
-                    style={{
-                        width: 74 * scale,
-                        height: 54 * scale
-                    }}
-                />
-                <div
-                    className="absolute left-1/2 top-6 -translate-x-[68%] rounded-full border-[4px] border-black bg-[#37a14d]"
-                    style={{
-                        width: 48 * scale,
-                        height: 42 * scale
-                    }}
-                />
-                <div
-                    className="absolute right-1 top-6 translate-x-[10%] rounded-full border-[4px] border-black bg-[#37a14d]"
-                    style={{
-                        width: 48 * scale,
-                        height: 42 * scale
-                    }}
-                />
-            </div>
-        </div>
-    );
-}
-
-type BattlefieldRockProps = {
-    style: CSSProperties;
-    scale?: number;
-};
-
-function BattlefieldRock({ style, scale = 1 }: BattlefieldRockProps)
-{
-    return (
-        <div
-            className="absolute rounded-[18px] border-[4px] border-black bg-[#b9c0ca]"
-            style={{
-                ...style,
-                width: 40 * scale,
-                height: 28 * scale
-            }}
-        />
-    );
-}
-
-type BattlefieldFlowerProps = {
-    style: CSSProperties;
-};
-
-function BattlefieldFlower({ style }: BattlefieldFlowerProps)
-{
-    return (
-        <div className="absolute" style={style}>
-            <div className="relative h-8 w-8">
-                <div className="absolute left-1/2 top-0 h-3 w-3 -translate-x-1/2 border-2 border-black bg-white" />
-                <div className="absolute bottom-0 left-1/2 h-3 w-3 -translate-x-1/2 border-2 border-black bg-white" />
-                <div className="absolute left-0 top-1/2 h-3 w-3 -translate-y-1/2 border-2 border-black bg-white" />
-                <div className="absolute right-0 top-1/2 h-3 w-3 -translate-y-1/2 border-2 border-black bg-white" />
-                <div className="absolute left-1/2 top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 border-2 border-black bg-[#f5d548]" />
-            </div>
-        </div>
-    );
-}
-
-type EnemyStackPreviewProps = {
-    cards: CombatCard[];
-};
-
-function EnemyStackPreview({ cards }: EnemyStackPreviewProps)
-{
-    if (cards.length === 0) {
-        return null;
-    }
+    const potionItems = Object.values(POTION_DEFINITIONS);
+    const totalPotions = potionItems.reduce((sum, potion) => sum + potionInventory[potion.id], 0);
 
     return (
-        <div className="absolute left-1/2 top-[58px] z-30 flex -translate-x-1/2 items-end gap-1">
-            {cards.map((card, index) => (
-                <div
-                    key={card.id}
-                    className={`flex h-11 w-11 items-center justify-center border-[3px] border-black text-sm font-black uppercase shadow-[3px_3px_0_0_#000000] ${getCardToneClasses(card, false)}`}
-                    style={{
-                        marginLeft: index === 0 ? 0 : -8,
-                        transform: `translateY(${index * -8}px)`
-                    }}
-                >
-                    {getCardInitials(card.name)}
-                </div>
-            ))}
-        </div>
-    );
-}
-
-type BattlefieldUnitProps = {
-    label: string;
-    healthLabel: string;
-    role: 'player' | 'dummy';
-    style: CSSProperties;
-    stackedCards?: CombatCard[];
-    healthRatio?: number;
-    isSelected?: boolean;
-    isDead?: boolean;
-    onSelect?: () => void;
-    onDragOverCard?: (event: DragEvent<HTMLButtonElement>) => void;
-    onDropCard?: (event: DragEvent<HTMLButtonElement>) => void;
-};
-
-function BattlefieldUnit({
-    label,
-    healthLabel,
-    role,
-    style,
-    stackedCards = [],
-    healthRatio = 1,
-    isSelected = false,
-    isDead = false,
-    onSelect,
-    onDragOverCard,
-    onDropCard
-}: BattlefieldUnitProps)
-{
-    const unitContent = (
-        <div className="relative flex flex-col items-center">
-            <EnemyStackPreview cards={stackedCards} />
-
-            <div className="mb-3 w-[124px]">
-                <div className="mb-1 border-[3px] border-black bg-white/90 px-2 py-1 text-center text-sm font-semibold">
-                    {healthLabel}
-                </div>
-                <div className="h-5 border-[3px] border-black bg-[#4f0808] p-[2px]">
-                    <div
-                        className={`h-full ${isDead ? 'bg-[#767676]' : 'bg-[#de2a2a]'}`}
-                        style={{ width: `${Math.max(0, Math.min(1, healthRatio)) * 100}%` }}
-                    />
-                </div>
-            </div>
-
-            <div className="relative flex h-[132px] w-[108px] items-end justify-center">
-                {isSelected && !isDead ? (
-                    <>
-                        <div className="absolute left-2 top-3 h-5 w-5 border-l-[4px] border-t-[4px] border-black" />
-                        <div className="absolute right-2 top-3 h-5 w-5 border-r-[4px] border-t-[4px] border-black" />
-                        <div className="absolute bottom-4 left-2 h-5 w-5 border-b-[4px] border-l-[4px] border-black" />
-                        <div className="absolute bottom-4 right-2 h-5 w-5 border-b-[4px] border-r-[4px] border-black" />
-                    </>
-                ) : null}
-
-                {isDead ? (
-                    <>
-                        <div className="absolute left-6 top-6 h-1.5 w-16 rotate-45 bg-black" />
-                        <div className="absolute left-6 top-6 h-1.5 w-16 -rotate-45 bg-black" />
-                    </>
-                ) : null}
-
-                {role === 'player' ? (
-                    <div className="relative h-[110px] w-[82px]">
-                        <div className="absolute left-0 top-[26px] h-[14px] w-[38px] -rotate-[38deg] border-[3px] border-black bg-[#a75a37]" />
-                        <div className="absolute left-[10px] top-[16px] h-[6px] w-[28px] -rotate-[38deg] bg-[#d9dee5]" />
-                        <div className="absolute left-[24px] top-[10px] h-[34px] w-[34px] border-[3px] border-black bg-[#f6d3a5]" />
-                        <div className="absolute left-[18px] top-[42px] h-[40px] w-[46px] border-[3px] border-black bg-[#51639a]" />
-                        <div className="absolute left-[8px] top-[49px] h-[18px] w-[14px] border-[3px] border-black bg-[#f6d3a5]" />
-                        <div className="absolute right-[8px] top-[49px] h-[18px] w-[14px] border-[3px] border-black bg-[#f6d3a5]" />
-                        <div className="absolute left-[23px] bottom-0 h-[32px] w-[14px] border-[3px] border-black bg-[#694228]" />
-                        <div className="absolute right-[23px] bottom-0 h-[32px] w-[14px] border-[3px] border-black bg-[#694228]" />
-                    </div>
-                ) : (
-                    <div className="relative h-[108px] w-[78px]">
-                        <div className="absolute left-[26px] top-[4px] h-[24px] w-[24px] rounded-full border-[3px] border-black bg-[#b87645]" />
-                        <div className="absolute left-[31px] top-[23px] h-[52px] w-[14px] border-[3px] border-black bg-[#915a2f]" />
-                        <div className="absolute left-[8px] top-[39px] h-[16px] w-[60px] border-[3px] border-black bg-[#915a2f]" />
-                        <div className="absolute left-[11px] bottom-[10px] h-[14px] w-[56px] border-[3px] border-black bg-[#cf9658]" />
-                        <div className="absolute left-[24px] bottom-0 h-[12px] w-[8px] border-[3px] border-black bg-[#6f4525]" />
-                        <div className="absolute right-[24px] bottom-0 h-[12px] w-[8px] border-[3px] border-black bg-[#6f4525]" />
-                    </div>
-                )}
-            </div>
-
-            <div className="mt-2 border-[3px] border-black bg-white/90 px-2 py-1 text-xs font-semibold uppercase tracking-[0.18em]">
-                {label}
-            </div>
-        </div>
-    );
-
-    if (onSelect) {
-        return (
+        <div className="group relative pointer-events-auto">
             <button
                 type="button"
-                disabled={isDead}
-                onClick={onSelect}
-                onDragOver={onDragOverCard}
-                onDrop={onDropCard}
-                className={`absolute -translate-x-1/2 -translate-y-1/2 ${isDead ? 'cursor-not-allowed opacity-55 saturate-0' : isSelected ? 'scale-[1.03]' : 'hover:scale-[1.02]'}`}
-                style={style}
+                className="flex h-18 min-w-[132px] items-center justify-between gap-3 border-[3px] border-black bg-[#c5ebff]/95 px-4 py-3 text-left shadow-[4px_4px_0_0_#000000]"
             >
-                {unitContent}
+                <div>
+                    <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Potions</div>
+                    <div className="text-lg font-black uppercase">{totalPotions} Left</div>
+                </div>
+                <div className="flex h-12 w-12 items-center justify-center border-[3px] border-black bg-white text-2xl">
+                    !
+                </div>
             </button>
-        );
-    }
 
-    return (
-        <div className="absolute -translate-x-1/2 -translate-y-1/2" style={style}>
-            {unitContent}
+            <div className="absolute bottom-full right-0 z-40 mb-3 hidden w-[280px] flex-col gap-3 border-[3px] border-black bg-[#fff8dd] p-3 text-black shadow-[6px_6px_0_0_#000000] group-hover:flex group-focus-within:flex">
+                <div>
+                    <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Inventory</div>
+                    <div className="text-sm font-semibold">Drag onto yourself to use.</div>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                    {potionItems.map((potion) => {
+                        const quantity = potionInventory[potion.id];
+                        const isAvailable = quantity > 0;
+
+                        return (
+                            <button
+                                key={potion.id}
+                                type="button"
+                                draggable={isAvailable}
+                                disabled={!isAvailable}
+                                onDragStart={(event) => {
+                                    if (!isAvailable) {
+                                        event.preventDefault();
+                                        return;
+                                    }
+
+                                    onPotionDragStart(event, potion.id);
+                                }}
+                                className={`flex items-start gap-3 border-[3px] border-black p-3 text-left ${isAvailable ? 'bg-white' : 'bg-stone-200 opacity-60'}`}
+                            >
+                                <div className="flex h-12 w-12 shrink-0 items-center justify-center border-[3px] border-black bg-[#d7ebff] text-sm font-black uppercase">
+                                    {potion.shortLabel}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                    <div className="flex items-start justify-between gap-3">
+                                        <div className="text-sm font-black uppercase">{potion.name}</div>
+                                        <div className="border-2 border-black px-2 py-0.5 text-[10px] font-semibold uppercase">x{quantity}</div>
+                                    </div>
+                                    <div className="mt-1 text-xs font-semibold uppercase tracking-[0.14em] text-[#154a91]">{potion.effectLabel}</div>
+                                    <div className="mt-1 text-xs leading-5">{potion.description}</div>
+                                </div>
+                            </button>
+                        );
+                    })}
+                </div>
+            </div>
         </div>
     );
 }
@@ -870,10 +843,11 @@ function SetupScreen({
 
 type BattleScreenProps = {
     battleSession: BattleSession;
-    battleEnemies: BattleEnemies;
     allEnemiesDefeated: boolean;
-    payloadHandCard: CombatCard | null;
-    supportHandCards: CombatCard[];
+    battlePlayer: BattlePlayerState;
+    payloadHandCards: CombatCard[];
+    modifierHandCards: CombatCard[];
+    potionInventory: BattlePotionInventory;
     nextCard: CombatCard | null;
     nextRefillInMs: number | null;
     recentBattleLog: string[];
@@ -884,18 +858,19 @@ type BattleScreenProps = {
     queuedEnergyCost: number;
     canExecuteAttack: boolean;
     onPhaserSceneReady: (scene: Phaser.Scene) => void;
-    onTargetSelect: (targetId: TrainingDummyId) => void;
     onHandCardClick: (cardId: string) => void;
     onHandCardDragStart: (event: DragEvent<HTMLButtonElement>, cardId: string) => void;
+    onPotionDragStart: (event: DragEvent<HTMLButtonElement>, potionId: PotionId) => void;
     onExecuteAttack: () => void;
 };
 
 function BattleScreen({
     battleSession,
-    battleEnemies,
     allEnemiesDefeated,
-    payloadHandCard,
-    supportHandCards,
+    battlePlayer,
+    payloadHandCards,
+    modifierHandCards,
+    potionInventory,
     nextCard,
     nextRefillInMs,
     recentBattleLog,
@@ -906,9 +881,9 @@ function BattleScreen({
     queuedEnergyCost,
     canExecuteAttack,
     onPhaserSceneReady,
-    onTargetSelect,
     onHandCardClick,
     onHandCardDragStart,
+    onPotionDragStart,
     onExecuteAttack
 }: BattleScreenProps)
 {
@@ -925,8 +900,7 @@ function BattleScreen({
         : stackedTargetId
             ? getTrainingDummyLabel(stackedTargetId)
             : selectedTargetLabel;
-    const handCards = [payloadHandCard, ...supportHandCards]
-        .filter((card): card is CombatCard => card !== null)
+    const handCards = [...payloadHandCards, ...modifierHandCards]
         .slice(0, MAX_VISIBLE_HAND_SIZE);
 
     return (
@@ -974,10 +948,20 @@ function BattleScreen({
                             <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Queue</div>
                             <div className="text-lg font-semibold">{queuedCards.length} / 3 cards</div>
                         </div>
+                        <div className="border-[3px] border-black bg-[#d7ebff]/92 px-3 py-2 backdrop-blur-sm">
+                            <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Player</div>
+                            <div className="text-lg font-semibold">{battlePlayer.currentHp} / {battlePlayer.maxHp} HP</div>
+                            <div className="text-xs font-semibold uppercase tracking-[0.14em] text-[#154a91]">Shield {battlePlayer.shield}</div>
+                        </div>
                     </div>
                 </div>
 
                 <aside className="pointer-events-auto absolute bottom-5 right-5 z-30 flex w-[320px] max-w-[calc(100vw-40px)] flex-col gap-3">
+                    <PotionInventoryPanel
+                        potionInventory={potionInventory}
+                        onPotionDragStart={onPotionDragStart}
+                    />
+
                     <section className="border-[3px] border-black bg-[#efe5c4]/94 p-3 backdrop-blur-sm">
                         <div className="mb-3 flex items-center justify-between gap-3">
                             <div className="text-[11px] font-semibold uppercase tracking-[0.18em]">Target Stack</div>
@@ -1073,10 +1057,14 @@ function App()
     const [selectedCardIds, setSelectedCardIds] = useState<string[]>([]);
     const [cardTypeFilter, setCardTypeFilter] = useState<CardTypeFilter>('all');
     const [battleSession, setBattleSession] = useState<BattleSession | null>(null);
+    const [battlePlayer, setBattlePlayer] = useState<BattlePlayerState>(createInitialBattlePlayer);
     const [battleEnemies, setBattleEnemies] = useState<BattleEnemies>(createInitialBattleEnemies);
+    const [potionInventory, setPotionInventory] = useState<BattlePotionInventory>(createInitialPotionInventory);
     const [activePhaserScene, setActivePhaserScene] = useState<Phaser.Scene | null>(null);
     const [selectedTargetId, setSelectedTargetId] = useState<TrainingDummyId>(DEFAULT_TRAINING_DUMMY_ID);
     const [battleTargetStacks, setBattleTargetStacks] = useState<BattleTargetStacks>(createEmptyTargetStacks);
+    const [pendingAttack, setPendingAttack] = useState<PendingBattleAttack | null>(null);
+    const pendingAttackRef = useRef<PendingBattleAttack | null>(null);
 
     const availableCards = selectedDomain === null
         ? []
@@ -1095,10 +1083,12 @@ function App()
     const hasPayload = payloadCount > 0;
     const hasModifier = modifierCount > 0;
     const canStartBattle = selectedDomain !== null && isDeckFull && hasPayload && hasModifier;
-    const payloadHandCard = battleSession?.payloadHandCardId
-        ? combatCardMap.get(battleSession.payloadHandCardId) ?? null
-        : null;
-    const supportHandCards = battleSession?.supportHandCardIds.flatMap((cardId) => {
+    const payloadHandCards = battleSession?.payloadHandCardIds.flatMap((cardId) => {
+        const card = combatCardMap.get(cardId);
+
+        return card ? [card] : [];
+    }) ?? [];
+    const modifierHandCards = battleSession?.modifierHandCardIds.flatMap((cardId) => {
         const card = combatCardMap.get(cardId);
 
         return card ? [card] : [];
@@ -1122,16 +1112,18 @@ function App()
     const hasQueuedPayload = queuedCards.some((card) => card.type === 'payload');
     const attackTargetLabel = stackedTargetId ? getTrainingDummyLabel(stackedTargetId) : getTrainingDummyLabel(selectedTargetId);
     const allEnemiesDefeated = TRAINING_DUMMY_IDS.every((targetId) => battleEnemies[targetId].isDead);
-    const battlefieldSnapshot = buildBattlefieldSnapshot(
+    const battlefieldSnapshot = useMemo(() => buildBattlefieldSnapshot(
+        battlePlayer,
         battleEnemies,
         battleTargetStacks,
         selectedTargetId,
         allEnemiesDefeated
-    );
+    ), [allEnemiesDefeated, battleEnemies, battlePlayer, battleTargetStacks, selectedTargetId]);
     const canExecuteAttack = battleSession !== null
         && !allEnemiesDefeated
         && hasQueuedPayload
-        && queuedEnergyCost <= battleSession.energy;
+        && queuedEnergyCost <= battleSession.energy
+        && pendingAttack === null;
 
     useEffect(() => {
         if (!isBattleActive) {
@@ -1230,24 +1222,40 @@ function App()
             return;
         }
 
+        pendingAttackRef.current = null;
+        setPendingAttack(null);
+        setBattlePlayer(createInitialBattlePlayer());
         setBattleEnemies(createInitialBattleEnemies());
+        setPotionInventory(createInitialPotionInventory());
         setSelectedTargetId(DEFAULT_TRAINING_DUMMY_ID);
         setBattleTargetStacks(createEmptyTargetStacks());
         setBattleSession(createBattleSession(selectedCardIds, Date.now(), combatCardMap));
     };
 
     const handleHandCardDragStart = (event: DragEvent<HTMLButtonElement>, cardId: string) => {
+        if (pendingAttackRef.current !== null) {
+            event.preventDefault();
+            return;
+        }
+
         event.dataTransfer.setData('text/plain', cardId);
+        event.dataTransfer.setData('application/json', JSON.stringify({ dragType: 'card', cardId }));
         event.dataTransfer.effectAllowed = 'move';
     };
 
-    const handleDummyDragOver = (event: DragEvent<HTMLButtonElement>) => {
-        event.preventDefault();
-        event.dataTransfer.dropEffect = 'move';
+    const handlePotionDragStart = (event: DragEvent<HTMLButtonElement>, potionId: PotionId) => {
+        if (pendingAttackRef.current !== null || battleSession === null) {
+            event.preventDefault();
+            return;
+        }
+
+        event.dataTransfer.setData('application/json', JSON.stringify({ dragType: 'potion', potionId }));
+        event.dataTransfer.setData('text/plain', potionId);
+        event.dataTransfer.effectAllowed = 'move';
     };
 
     const assignCardToTargetStack = (cardId: string, targetId: TrainingDummyId) => {
-        if (battleSession === null || battleEnemies[targetId].isDead || allEnemiesDefeated) {
+        if (pendingAttackRef.current !== null || battleSession === null || battleEnemies[targetId].isDead || allEnemiesDefeated) {
             return;
         }
 
@@ -1283,13 +1291,8 @@ function App()
         });
     };
 
-    const handleDummyDrop = (event: DragEvent<HTMLButtonElement>, targetId: TrainingDummyId) => {
-        event.preventDefault();
-        assignCardToTargetStack(event.dataTransfer.getData('text/plain'), targetId);
-    };
-
     const handleHandCardClick = (cardId: string) => {
-        if (allEnemiesDefeated || battleEnemies[selectedTargetId].isDead) {
+        if (pendingAttackRef.current !== null || allEnemiesDefeated || battleEnemies[selectedTargetId].isDead) {
             return;
         }
 
@@ -1307,7 +1310,7 @@ function App()
     };
 
     const handleExecuteAttack = () => {
-        if (battleSession === null || stackedTargetId === null) {
+        if (pendingAttackRef.current !== null || battleSession === null || stackedTargetId === null) {
             return;
         }
 
@@ -1321,31 +1324,48 @@ function App()
         const appliedDamage = applyDamageToEnemy(targetEnemy, resolvedDamage);
         const combatLogEntries = buildCombatLogEntries(targetEnemy.label, resolvedDamage, appliedDamage);
         const attackNow = Date.now();
+        const nextPendingAttack: PendingBattleAttack = {
+            attackId: `${attackNow}-${Math.random().toString(36).slice(2, 8)}`,
+            attackNow,
+            targetId: stackedTargetId,
+            targetLabel: attackTargetLabel,
+            queuedCardIds: [...queuedCardIds],
+            resolvedDamage,
+            appliedDamage,
+            combatLogEntries,
+            impactApplied: false
+        };
 
-        setBattleEnemies((currentEnemies) => ({
-            ...currentEnemies,
-            [stackedTargetId]: appliedDamage.enemy
-        }));
+        pendingAttackRef.current = nextPendingAttack;
+        setPendingAttack(nextPendingAttack);
 
-        setBattleSession((currentSession) => {
-            if (currentSession === null) {
-                return currentSession;
+        const animationRequest: BattleAttackAnimationRequest = {
+            attackId: nextPendingAttack.attackId,
+            attackerId: 'player',
+            targetId: stackedTargetId,
+            cardIds: [...queuedCardIds],
+            payloadCardId: resolvedDamage.payloadCard?.id ?? null,
+            modifierCardIds: resolvedDamage.modifierCards.map((card) => card.id),
+            hitCount: resolvedDamage.hitCount,
+            totalDamage: appliedDamage.actualDamage,
+            defeated: appliedDamage.defeated,
+            timings: {
+                lungeMs: 170,
+                impactMs: 80,
+                returnMs: 190
+            },
+            effects: {
+                slash: true,
+                hitFlash: true,
+                cameraShake: appliedDamage.actualDamage > 0
             }
+        };
 
-            const playedSession = playBattleCards(currentSession, queuedCardIds, attackTargetLabel, attackNow, combatCardMap);
-            const nextBattleLog = [...combatLogEntries, ...playedSession.battleLog.filter((entry, index) => index !== 0)];
-
-            return {
-                ...playedSession,
-                battleLog: nextBattleLog.slice(0, 5)
-            };
-        });
-
-        setBattleTargetStacks(createEmptyTargetStacks());
+        EventBus.emit('battle-attack-animation-request', animationRequest);
     };
 
     const handleTargetSelect = (targetId: TrainingDummyId) => {
-        if (battleEnemies[targetId].isDead) {
+        if (pendingAttackRef.current !== null || battleEnemies[targetId].isDead) {
             return;
         }
 
@@ -1369,15 +1389,126 @@ function App()
 
             assignCardToTargetStack(payload.cardId, payload.targetId as TrainingDummyId);
         };
+        const handleBattlePotionDropped = (payload: { potionId?: string; targetId?: string }) => {
+            if (!payload.potionId || payload.targetId !== 'player-1') {
+                return;
+            }
+
+            const potionId = payload.potionId as PotionId;
+
+            if (!(potionId in POTION_DEFINITIONS) || pendingAttackRef.current !== null) {
+                return;
+            }
+
+            if (potionInventory[potionId] <= 0) {
+                return;
+            }
+
+            const appliedPotion = applyPotionToPlayer(battlePlayer, potionId);
+
+            if (!appliedPotion.consumed) {
+                return;
+            }
+
+            setBattlePlayer(appliedPotion.player);
+            setPotionInventory((currentInventory) => ({
+                ...currentInventory,
+                [potionId]: Math.max(0, currentInventory[potionId] - 1)
+            }));
+            setBattleSession((currentSession) => {
+                if (currentSession === null) {
+                    return currentSession;
+                }
+
+                return {
+                    ...currentSession,
+                    battleLog: [appliedPotion.logEntry, ...currentSession.battleLog].slice(0, 5)
+                };
+            });
+        };
 
         EventBus.on('battle-target-selected', handleBattleTargetSelected);
         EventBus.on('battle-card-dropped-on-target', handleBattleCardDropped);
+        EventBus.on('battle-potion-dropped-on-target', handleBattlePotionDropped);
 
         return () => {
             EventBus.off('battle-target-selected', handleBattleTargetSelected);
             EventBus.off('battle-card-dropped-on-target', handleBattleCardDropped);
+            EventBus.off('battle-potion-dropped-on-target', handleBattlePotionDropped);
         };
-    }, [allEnemiesDefeated, battleEnemies, isBattleActive, selectedTargetId, battleSession]);
+    }, [allEnemiesDefeated, battleEnemies, battlePlayer, isBattleActive, potionInventory, selectedTargetId, battleSession]);
+
+    useEffect(() => {
+        if (!isBattleActive) {
+            return;
+        }
+
+        const applyPendingAttackImpact = (attack: PendingBattleAttack) => {
+            setBattleEnemies((currentEnemies) => ({
+                ...currentEnemies,
+                [attack.targetId]: attack.appliedDamage.enemy
+            }));
+
+            setBattleSession((currentSession) => {
+                if (currentSession === null) {
+                    return currentSession;
+                }
+
+                const playedSession = playBattleCards(currentSession, attack.queuedCardIds, attack.targetLabel, attack.attackNow, combatCardMap);
+                const nextBattleLog = [...attack.combatLogEntries, ...playedSession.battleLog.filter((_, index) => index !== 0)];
+
+                return {
+                    ...playedSession,
+                    battleLog: nextBattleLog.slice(0, 5)
+                };
+            });
+
+            setBattleTargetStacks(createEmptyTargetStacks());
+        };
+
+        const handleAttackImpact = (payload: { attackId?: string }) => {
+            const activePendingAttack = pendingAttackRef.current;
+
+            if (!payload.attackId || activePendingAttack === null || payload.attackId !== activePendingAttack.attackId || activePendingAttack.impactApplied) {
+                return;
+            }
+
+            const nextPendingAttack = {
+                ...activePendingAttack,
+                impactApplied: true
+            };
+
+            pendingAttackRef.current = nextPendingAttack;
+            setPendingAttack(nextPendingAttack);
+            applyPendingAttackImpact(nextPendingAttack);
+        };
+
+        const handleAttackComplete = (payload: { attackId?: string }) => {
+            const activePendingAttack = pendingAttackRef.current;
+
+            if (!payload.attackId || activePendingAttack === null || payload.attackId !== activePendingAttack.attackId) {
+                return;
+            }
+
+            if (!activePendingAttack.impactApplied) {
+                applyPendingAttackImpact({
+                    ...activePendingAttack,
+                    impactApplied: true
+                });
+            }
+
+            pendingAttackRef.current = null;
+            setPendingAttack(null);
+        };
+
+        EventBus.on('battle-attack-animation-impact', handleAttackImpact);
+        EventBus.on('battle-attack-animation-complete', handleAttackComplete);
+
+        return () => {
+            EventBus.off('battle-attack-animation-impact', handleAttackImpact);
+            EventBus.off('battle-attack-animation-complete', handleAttackComplete);
+        };
+    }, [isBattleActive]);
 
     return (
         <div id="app" className="h-screen w-screen overflow-hidden bg-[#7fd03e] text-black">
@@ -1405,10 +1536,11 @@ function App()
             ) : (
                 <BattleScreen
                     battleSession={battleSession}
-                    battleEnemies={battleEnemies}
                     allEnemiesDefeated={allEnemiesDefeated}
-                    payloadHandCard={payloadHandCard}
-                    supportHandCards={supportHandCards}
+                    battlePlayer={battlePlayer}
+                    payloadHandCards={payloadHandCards}
+                    modifierHandCards={modifierHandCards}
+                    potionInventory={potionInventory}
                     nextCard={nextCard}
                     nextRefillInMs={nextRefillInMs}
                     recentBattleLog={battleSession.battleLog.slice(0, 2)}
@@ -1419,9 +1551,9 @@ function App()
                     queuedEnergyCost={queuedEnergyCost}
                     canExecuteAttack={canExecuteAttack}
                     onPhaserSceneReady={setActivePhaserScene}
-                    onTargetSelect={handleTargetSelect}
                     onHandCardClick={handleHandCardClick}
                     onHandCardDragStart={handleHandCardDragStart}
+                    onPotionDragStart={handlePotionDragStart}
                     onExecuteAttack={handleExecuteAttack}
                 />
             )}

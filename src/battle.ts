@@ -1,10 +1,12 @@
 import type { CombatCard } from './cards';
 
-export const MAX_VISIBLE_HAND_SIZE = 4;
+export const MAX_VISIBLE_HAND_SIZE = 5;
 export const MAX_BATTLE_ENERGY = 10;
 export const STARTING_BATTLE_ENERGY = 5;
 
 const MAX_BATTLE_LOG_ITEMS = 5;
+const MAX_VISIBLE_PAYLOAD_CARDS = 2;
+const MAX_VISIBLE_MODIFIER_CARDS = 3;
 const SINGLE_ELIXIR_PER_MS = 1 / 2800;
 const DOUBLE_ELIXIR_PER_MS = 1 / 1400;
 const TRIPLE_ELIXIR_PER_MS = 1 / 900;
@@ -20,8 +22,8 @@ export type ElixirPhase = {
 
 export type BattleSession = {
     deckOrderCardIds: string[];
-    payloadHandCardId: string | null;
-    supportHandCardIds: string[];
+    payloadHandCardIds: string[];
+    modifierHandCardIds: string[];
     nextCardId: string | null;
     cycleQueueCardIds: string[];
     pendingRefillCount: number;
@@ -46,6 +48,10 @@ const getCard = (cardId: string, cardMap: CardLookup) => {
 
 const isPayloadCard = (cardId: string, cardMap: CardLookup) => {
     return getCard(cardId, cardMap).type === 'payload';
+};
+
+const isModifierCard = (cardId: string, cardMap: CardLookup) => {
+    return getCard(cardId, cardMap).type === 'modifier';
 };
 
 const createShuffledDeckOrder = (deckCardIds: string[]) => {
@@ -138,35 +144,70 @@ const getGeneratedEnergy = (battleStartedAt: number, startTime: number, endTime:
     return generatedEnergy;
 };
 
-const drawVisibleNextCard = (session: BattleSession): BattleSession => {
-    if (session.nextCardId === null) {
-        return session;
-    }
-
+const promoteNextCard = (session: BattleSession) => {
     const nextQueueCardIds = [...session.cycleQueueCardIds];
-    const promotedNextCardId = nextQueueCardIds.shift() ?? null;
 
     return {
-        ...session,
-        supportHandCardIds: [...session.supportHandCardIds, session.nextCardId],
-        nextCardId: promotedNextCardId,
+        nextCardId: nextQueueCardIds.shift() ?? null,
         cycleQueueCardIds: nextQueueCardIds
     };
 };
 
-const pullPayloadIntoDedicatedSlot = (session: BattleSession, cardMap: CardLookup): BattleSession => {
-    if (session.payloadHandCardId !== null) {
+const drawNextModifierCard = (session: BattleSession): BattleSession => {
+    if (session.nextCardId === null || session.modifierHandCardIds.length >= MAX_VISIBLE_MODIFIER_CARDS) {
+        return session;
+    }
+
+    const promoted = promoteNextCard(session);
+
+    return {
+        ...session,
+        modifierHandCardIds: [...session.modifierHandCardIds, session.nextCardId],
+        nextCardId: promoted.nextCardId,
+        cycleQueueCardIds: promoted.cycleQueueCardIds
+    };
+};
+
+const pullModifierIntoVisibleRow = (session: BattleSession, cardMap: CardLookup): BattleSession => {
+    if (session.modifierHandCardIds.length >= MAX_VISIBLE_MODIFIER_CARDS) {
+        return session;
+    }
+
+    if (session.nextCardId !== null && isModifierCard(session.nextCardId, cardMap)) {
+        return drawNextModifierCard(session);
+    }
+
+    const modifierQueueIndex = session.cycleQueueCardIds.findIndex((cardId) => isModifierCard(cardId, cardMap));
+
+    if (modifierQueueIndex === -1) {
+        return session;
+    }
+
+    const nextQueueCardIds = [...session.cycleQueueCardIds];
+    const [modifierCardId] = nextQueueCardIds.splice(modifierQueueIndex, 1);
+
+    return {
+        ...session,
+        modifierHandCardIds: modifierCardId === undefined
+            ? session.modifierHandCardIds
+            : [...session.modifierHandCardIds, modifierCardId],
+        cycleQueueCardIds: nextQueueCardIds
+    };
+};
+
+const pullPayloadIntoVisibleRow = (session: BattleSession, cardMap: CardLookup): BattleSession => {
+    if (session.payloadHandCardIds.length >= MAX_VISIBLE_PAYLOAD_CARDS) {
         return session;
     }
 
     if (session.nextCardId !== null && isPayloadCard(session.nextCardId, cardMap)) {
-        const nextQueueCardIds = [...session.cycleQueueCardIds];
+        const promoted = promoteNextCard(session);
 
         return {
             ...session,
-            payloadHandCardId: session.nextCardId,
-            nextCardId: nextQueueCardIds.shift() ?? null,
-            cycleQueueCardIds: nextQueueCardIds
+            payloadHandCardIds: [...session.payloadHandCardIds, session.nextCardId],
+            nextCardId: promoted.nextCardId,
+            cycleQueueCardIds: promoted.cycleQueueCardIds
         };
     }
 
@@ -181,30 +222,51 @@ const pullPayloadIntoDedicatedSlot = (session: BattleSession, cardMap: CardLooku
 
     return {
         ...session,
-        payloadHandCardId: payloadCardId ?? null,
+        payloadHandCardIds: payloadCardId === undefined
+            ? session.payloadHandCardIds
+            : [...session.payloadHandCardIds, payloadCardId],
         cycleQueueCardIds: nextQueueCardIds
     };
 };
 
-const fillSupportHand = (session: BattleSession): BattleSession => {
+const fillPayloadHand = (session: BattleSession, cardMap: CardLookup): BattleSession => {
     let updatedSession = { ...session };
 
-    while (updatedSession.supportHandCardIds.length < MAX_VISIBLE_HAND_SIZE - 1 && updatedSession.nextCardId !== null) {
-        updatedSession = drawVisibleNextCard(updatedSession);
+    while (updatedSession.payloadHandCardIds.length < MAX_VISIBLE_PAYLOAD_CARDS) {
+        const nextSession = pullPayloadIntoVisibleRow(updatedSession, cardMap);
+
+        if (nextSession === updatedSession) {
+            break;
+        }
+
+        updatedSession = nextSession;
+    }
+
+    return updatedSession;
+};
+
+const fillModifierHand = (session: BattleSession, cardMap: CardLookup): BattleSession => {
+    let updatedSession = { ...session };
+
+    while (updatedSession.modifierHandCardIds.length < MAX_VISIBLE_MODIFIER_CARDS) {
+        const nextSession = pullModifierIntoVisibleRow(updatedSession, cardMap);
+
+        if (nextSession === updatedSession) {
+            break;
+        }
+
+        updatedSession = nextSession;
     }
 
     return updatedSession;
 };
 
 export const ensurePayloadVisible = (session: BattleSession, cardMap: CardLookup): BattleSession => {
-    return fillSupportHand(pullPayloadIntoDedicatedSlot(session, cardMap));
+    return fillModifierHand(fillPayloadHand(session, cardMap), cardMap);
 };
 
 export const getVisibleHandCardIds = (session: BattleSession) => {
-    return [
-        session.payloadHandCardId,
-        ...session.supportHandCardIds
-    ].filter((cardId): cardId is string => cardId !== null);
+    return [...session.payloadHandCardIds, ...session.modifierHandCardIds];
 };
 
 const scheduleNextRefill = (session: BattleSession, refillFromTime: number) => {
@@ -234,8 +296,8 @@ export const createBattleSession = (deckCardIds: string[], now: number, _cardMap
     const deckOrderCardIds = createShuffledDeckOrder(deckCardIds);
     const baseSession: BattleSession = {
         deckOrderCardIds,
-        payloadHandCardId: null,
-        supportHandCardIds: [],
+        payloadHandCardIds: [],
+        modifierHandCardIds: [],
         nextCardId: deckOrderCardIds[0] ?? null,
         cycleQueueCardIds: deckOrderCardIds.slice(1),
         pendingRefillCount: 0,
@@ -263,7 +325,7 @@ export const advanceBattleSession = (session: BattleSession, now: number, cardMa
 
     while (updatedSession.pendingRefillCount > 0 && updatedSession.nextRefillAt !== null && updatedSession.nextRefillAt <= safeNow) {
         const refillAt = updatedSession.nextRefillAt;
-        const refilledSession = fillSupportHand(updatedSession);
+        const refilledSession = fillModifierHand(updatedSession, cardMap);
 
         updatedSession = {
             ...refilledSession,
@@ -303,10 +365,8 @@ export const playBattleCards = (
 
     let updatedSession: BattleSession = {
         ...advancedSession,
-        payloadHandCardId: orderedPlayableCardIds.includes(advancedSession.payloadHandCardId ?? '')
-            ? null
-            : advancedSession.payloadHandCardId,
-        supportHandCardIds: advancedSession.supportHandCardIds.filter((cardId) => !orderedPlayableCardIds.includes(cardId)),
+        payloadHandCardIds: advancedSession.payloadHandCardIds.filter((cardId) => !orderedPlayableCardIds.includes(cardId)),
+        modifierHandCardIds: advancedSession.modifierHandCardIds.filter((cardId) => !orderedPlayableCardIds.includes(cardId)),
         cycleQueueCardIds: [...advancedSession.cycleQueueCardIds, ...orderedPlayableCardIds],
         energy: Math.max(0, advancedSession.energy - totalEnergyCost),
         lastUpdatedAt: now,
